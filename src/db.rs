@@ -1083,10 +1083,12 @@ impl WordMemoryStore {
                          WHERE last_reviewed_date = ?1 AND word_id != ?2",
                     )
                     .map_err(|e| e.to_string())?;
-                stmt.query_map(params![today, excl.unwrap_or(-1)], |r| r.get(0))
+                let out: Vec<i64> = stmt
+                    .query_map(params![today, excl.unwrap_or(-1)], |r| r.get(0))
                     .map_err(|e| e.to_string())?
                     .flatten()
-                    .collect()
+                    .collect();
+                out
             };
 
             let history_ids: Vec<i64> = {
@@ -1097,10 +1099,12 @@ impl WordMemoryStore {
                          WHERE last_reviewed_date != '' AND last_reviewed_date < ?1 AND word_id != ?2",
                     )
                     .map_err(|e| e.to_string())?;
-                stmt.query_map(params![today, excl.unwrap_or(-1)], |r| r.get(0))
+                let out: Vec<i64> = stmt
+                    .query_map(params![today, excl.unwrap_or(-1)], |r| r.get(0))
                     .map_err(|e| e.to_string())?
                     .flatten()
-                    .collect()
+                    .collect();
+                out
             };
 
             // Weighted heavily toward today's words (75% today / 25% history)
@@ -1439,7 +1443,7 @@ impl WordMemoryStore {
                 "SELECT id, rank FROM words WHERE wordlist = ?1"
             };
             let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
-            if settings.wordlist_filter == "all" {
+            let out: Vec<(i64, i64)> = if settings.wordlist_filter == "all" {
                 stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(|e| e.to_string())?
                     .flatten()
@@ -1451,7 +1455,8 @@ impl WordMemoryStore {
                 .map_err(|e| e.to_string())?
                 .flatten()
                 .collect()
-            }
+            };
+            out
         };
 
         let mut attempts = 0;
@@ -1490,10 +1495,12 @@ impl WordMemoryStore {
                      FROM words ORDER BY RANDOM() LIMIT 120",
                 )
                 .map_err(|e| e.to_string())?;
-            stmt.query_map([], Self::map_raw_word)
+            let out: Vec<RawWordRow> = stmt
+                .query_map([], Self::map_raw_word)
                 .map_err(|e| e.to_string())?
                 .flatten()
-                .collect()
+                .collect();
+            out
         };
 
         let mut questions: Vec<QuizQuestion> = Vec::new();
@@ -1624,13 +1631,14 @@ impl WordMemoryStore {
                 today,
             )?;
 
+            let fallback_meaning = raw.summary_meaning();
             results.push(QuizGradeItem {
                 word_id: ans.word_id,
                 word: raw.word,
                 correct: is_correct,
                 chosen_meaning: ans.selected_text.clone(),
                 correct_meaning: if ans.correct_text.is_empty() {
-                    raw.summary_meaning()
+                    fallback_meaning
                 } else {
                     ans.correct_text.clone()
                 },
