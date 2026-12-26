@@ -1,0 +1,9 @@
+/target
+/dist
+/dist-oix
+/frontend/node_modules
+/frontend/dist
+/*.dll
+/*.so
+/*.dylib
+*.oix

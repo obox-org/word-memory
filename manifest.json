@@ -1,0 +1,43 @@
+{
+  "id": "word-memory.chenzhi",
+  "name": "%ext.name%",
+  "version": "1.0.0",
+  "author": "chenzhi",
+  "runtime": "rust",
+  "main": "index.dll",
+  "description": "%ext.desc%",
+  "icon": "BookOpen",
+  "category": "productivity",
+  "contributes": {
+    "commands": [
+      { "command": "wordMemory.getDashboard", "title": "Get Word Memory Dashboard" },
+      { "command": "wordMemory.nextCard", "title": "Get Next Study Card" },
+      { "command": "wordMemory.submitReview", "title": "Submit Word Review" },
+      { "command": "wordMemory.submitSpotCheck", "title": "Submit Spot Check Answer" },
+      { "command": "wordMemory.generateQuiz", "title": "Generate 10-Word Quiz" },
+      { "command": "wordMemory.submitQuiz", "title": "Submit Quiz Answers" },
+      { "command": "wordMemory.listErrors", "title": "List Word Error Logs" },
+      { "command": "wordMemory.resolveError", "title": "Resolve Word Error" },
+      { "command": "wordMemory.searchWords", "title": "Search Vocabulary" },
+      { "command": "wordMemory.getSettings", "title": "Get Word Memory Settings" },
+      { "command": "wordMemory.updateSettings", "title": "Update Word Memory Settings" },
+      { "command": "wordMemory.importCsv", "title": "Import Vocabulary CSV" },
+      { "command": "wordMemory.checkDueReminders", "title": "Check Due Study Reminders" },
+      { "command": "wordMemory.triggerTestReminder", "title": "Trigger Test Study Reminder" }
+    ],
+    "apps": [
+      {
+        "id": "word-memory.app",
+        "name": "%app.name%",
+        "shortDescription": "%app.desc%",
+        "icon": "BookOpen",
+        "defaultLaunchMode": "window",
+        "defaultSize": {
+          "width": 1060,
+          "height": 740
+        },
+        "entry": "dist/index.html"
+      }
+    ]
+  }
+}

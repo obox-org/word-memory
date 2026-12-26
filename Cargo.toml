@@ -1,0 +1,25 @@
+[package]
+name = "obox_word_memory"
+version = "1.0.0"
+edition = "2021"
+description = "Word Memory extension for obox built with Rust, SQLite3, FSRS-5 spaced repetition, and React + Vite"
+
+[lib]
+name = "index"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+obox-ext-sdk = { path = "sdk/obox-ext-sdk" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+csv = "1.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = "0.4"
+rand = "0.8"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
