@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BookOpen, ClipboardCheck, Library, Settings, X } from 'lucide-react';
-import type { DashboardStats, NavTab, SettingsData } from './types';
+import { BookOpen, ClipboardCheck, Library, X } from 'lucide-react';
+import type { DashboardStats, NavTab } from './types';
 import {
   getLocalHHMM,
   getLocalToday,
@@ -11,7 +11,6 @@ import {
 import { StudyView } from './components/StudyView';
 import { QuizView } from './components/QuizView';
 import { LexiconView } from './components/LexiconView';
-import { SettingsView } from './components/SettingsView';
 
 export const App: React.FC = () => {
   useOboxHost();
@@ -39,6 +38,12 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void loadDashboard();
+    // Refresh dashboard & synced host settings whenever user returns from System Settings
+    const onFocus = () => {
+      void loadDashboard();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, [loadDashboard]);
 
   // Poll configured reminders every 30s (respects weekendRest & per-day dedup in SQLite)
@@ -61,10 +66,6 @@ export const App: React.FC = () => {
 
   const showSuccess = useCallback((msg: string) => {
     setNotice({ type: 'ok', text: msg });
-  }, []);
-
-  const handleSettingsSaved = useCallback((nextSettings: SettingsData) => {
-    setDashboard((prev) => (prev ? { ...prev, settings: nextSettings } : prev));
   }, []);
 
   return (
@@ -119,14 +120,6 @@ export const App: React.FC = () => {
               <span className="wm-nav-count">{dashboard.unresolvedErrors}</span>
             )}
           </button>
-          <button
-            type="button"
-            className={`wm-nav-btn ${tab === 'settings' ? 'is-active' : ''}`}
-            onClick={() => setTab('settings')}
-          >
-            <Settings size={14} />
-            设置
-          </button>
         </nav>
       </header>
 
@@ -148,35 +141,29 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {tab === 'study' && (
+        {/* Keep StudyView & QuizView mounted so switching tabs preserves state without destroying */}
+        <div className={`wm-tab-pane ${tab === 'study' ? 'is-active' : ''}`}>
           <StudyView
+            isActive={tab === 'study'}
             dashboard={dashboard}
             onDashboardUpdate={setDashboard}
             onError={showError}
           />
-        )}
+        </div>
 
-        {tab === 'quiz' && (
+        <div className={`wm-tab-pane ${tab === 'quiz' ? 'is-active' : ''}`}>
           <QuizView onDashboardUpdate={setDashboard} onError={showError} />
-        )}
+        </div>
 
-        {tab === 'lexicon' && (
+        <div className={`wm-tab-pane ${tab === 'lexicon' ? 'is-active' : ''}`}>
           <LexiconView
+            isActive={tab === 'lexicon'}
+            totalWords={dashboard?.totalWords ?? 0}
+            onSuccess={showSuccess}
             onError={showError}
             onRefreshDashboard={() => void loadDashboard()}
           />
-        )}
-
-        {tab === 'settings' && (
-          <SettingsView
-            settings={dashboard?.settings ?? null}
-            totalWords={dashboard?.totalWords ?? 0}
-            onSettingsSaved={handleSettingsSaved}
-            onCsvImported={() => void loadDashboard()}
-            onSuccess={showSuccess}
-            onError={showError}
-          />
-        )}
+        </div>
       </main>
     </div>
   );

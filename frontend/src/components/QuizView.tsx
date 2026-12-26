@@ -116,7 +116,7 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
             <div>
               <h2 className="wm-section-title">本轮测试完成</h2>
               <p className="wm-section-desc">
-                答错的单词已自动写入 SQLite 错题记录表，并同步更新 FSRS-5 复习周期。
+                答错的单词已自动记入错题本，后续学习中将随机穿插巩固。
               </p>
             </div>
             <div style={{ textAlign: 'right' }}>

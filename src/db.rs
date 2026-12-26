@@ -238,6 +238,7 @@ pub struct ChoiceOption {
 pub struct NextCardResponse {
     pub is_spot_check: bool,
     pub spot_check_source: Option<String>, // "today" | "history"
+    pub card_source: String,               // "new" | "review" | "error_book" | "spot_check"
     pub card: WordCard,
     pub choices: Vec<ChoiceOption>,
     pub correct_option_id: Option<String>,
@@ -287,6 +288,30 @@ pub struct SettingsData {
     pub reminder_times: Vec<String>,
     pub weekend_rest: bool,
     pub wordlist_filter: String,
+    pub error_review_probability: i64,
+}
+
+pub fn parse_reminder_times_str(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c == '，' || c == ';' || c == '；' || c.is_whitespace()) {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // Normalize H:MM to HH:MM if valid
+        let normalized = if t.len() == 4 && t.as_bytes()[1] == b':' {
+            format!("0{t}")
+        } else {
+            t.to_string()
+        };
+        if NaiveTime::parse_from_str(&normalized, "%H:%M").is_ok()
+            && !out.iter().any(|x| x == &normalized)
+        {
+            out.push(normalized);
+        }
+    }
+    out.sort();
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,13 +412,6 @@ impl RawWordRow {
                     en: en.to_string(),
                 });
             }
-        }
-        if !self.domain_def.trim().is_empty() {
-            defs.push(PosDefinition {
-                pos: "专业".to_string(),
-                zh: self.domain_def.trim().to_string(),
-                en: String::new(),
-            });
         }
         if defs.is_empty() && !self.en_brief.trim().is_empty() {
             defs.push(PosDefinition {
@@ -515,6 +533,7 @@ impl WordMemoryStore {
             ("reminder_times", r#"["09:00","21:00"]"#),
             ("weekend_rest", "true"),
             ("wordlist_filter", "all"),
+            ("error_review_probability", "25"),
         ];
         for (k, v) in defaults {
             conn.execute(
@@ -529,7 +548,7 @@ impl WordMemoryStore {
             db_path,
             conn,
             cards_since_spot_check: 0,
-            next_spot_check_threshold: rng.gen_range(4..=6),
+            next_spot_check_threshold: rng.gen_range(3..=5),
             last_served_word_id: None,
         })
     }
@@ -571,6 +590,11 @@ impl WordMemoryStore {
             .get("wordlist_filter")
             .cloned()
             .unwrap_or_else(|| "all".to_string());
+        let error_review_probability = map
+            .get("error_review_probability")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(25)
+            .clamp(0, 60);
 
         Ok(SettingsData {
             daily_goal,
@@ -578,6 +602,7 @@ impl WordMemoryStore {
             reminder_times,
             weekend_rest,
             wordlist_filter,
+            error_review_probability,
         })
     }
 
@@ -616,6 +641,10 @@ impl WordMemoryStore {
                 },
             ),
             ("wordlist_filter", wordlist_filter.clone()),
+            (
+                "error_review_probability",
+                input.error_review_probability.clamp(0, 60).to_string(),
+            ),
         ];
 
         for (k, v) in pairs {
@@ -986,6 +1015,152 @@ impl WordMemoryStore {
         Ok(Self::pick_weighted_id(&candidates))
     }
 
+    fn pick_error_book_word(&self, exclude_id: Option<i64>) -> Result<Option<i64>, String> {
+        let excl = exclude_id.unwrap_or(-1);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT word_id FROM error_logs
+                 WHERE resolved = 0 AND word_id != ?1
+                 ORDER BY created_at DESC LIMIT 80",
+            )
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![excl], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let mut rng = rand::thread_rng();
+        Ok(ids.choose(&mut rng).copied())
+    }
+
+    /// Record a studied word when user advances via Next without manual FSRS button grading.
+    pub fn mark_studied(&mut self, word_id: i64, today: &str) -> Result<WordCard, String> {
+        let raw = self.load_raw_word(word_id)?;
+        let (current_state, _) = self.load_progress(word_id)?;
+        let now = now_sec();
+        let is_first_time = current_state.reps == 0;
+
+        let already_studied_today: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM review_logs WHERE word_id = ?1 AND review_date = ?2 AND mode = 'study' LIMIT 1",
+                params![word_id, today],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false);
+
+        if is_first_time {
+            self.conn
+                .execute(
+                    "INSERT INTO study_progress (
+                        word_id, word, state, stability, difficulty, reps, lapses, last_rating,
+                        scheduled_days, due_at, last_reviewed_at, first_learned_date, last_reviewed_date,
+                        correct_streak, wrong_count
+                     ) VALUES (?1, ?2, 'learning', 1.0, 5.0, 1, 0, 3, 1.0, ?3, ?4, ?5, ?5, 0, 0)
+                     ON CONFLICT(word_id) DO UPDATE SET
+                        last_reviewed_at = excluded.last_reviewed_at,
+                        last_reviewed_date = excluded.last_reviewed_date",
+                    params![word_id, raw.word, now + 86400, now, today],
+                )
+                .map_err(|e| format!("Failed to mark word studied: {e}"))?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE study_progress
+                     SET last_reviewed_at = ?1, last_reviewed_date = ?2
+                     WHERE word_id = ?3",
+                    params![now, today, word_id],
+                )
+                .map_err(|e| format!("Failed to update study timestamp: {e}"))?;
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO review_logs (
+                    word_id, word, mode, rating, correct, stability_after, difficulty_after,
+                    scheduled_days, review_date, created_at
+                 ) VALUES (?1, ?2, 'study', 3, 1, ?3, ?4, 1.0, ?5, ?6)",
+                params![
+                    word_id,
+                    raw.word,
+                    if is_first_time { 1.0 } else { current_state.stability },
+                    current_state.difficulty,
+                    today,
+                    now,
+                ],
+            )
+            .map_err(|e| format!("Failed to log study pass: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO daily_stats (stat_date) VALUES (?1)",
+                params![today],
+            )
+            .map_err(|e| e.to_string())?;
+
+        if is_first_time {
+            self.conn
+                .execute(
+                    "UPDATE daily_stats SET new_learned = new_learned + 1 WHERE stat_date = ?1",
+                    params![today],
+                )
+                .map_err(|e| e.to_string())?;
+        } else if !already_studied_today {
+            self.conn
+                .execute(
+                    "UPDATE daily_stats SET reviewed = reviewed + 1 WHERE stat_date = ?1",
+                    params![today],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        self.cards_since_spot_check = self.cards_since_spot_check.saturating_add(1);
+        self.build_word_card(word_id)
+    }
+
+    /// Return ordered chronological history of words studied today for Previous-card recall.
+    pub fn get_today_history(&self, today: &str) -> Result<Vec<WordCard>, String> {
+        let ids: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT word_id FROM review_logs
+                     WHERE review_date = ?1 AND mode = 'study'
+                     ORDER BY id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let out: Vec<i64> = stmt
+                .query_map(params![today], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            out
+        };
+
+        // Keep chronological order while deduplicating consecutive/repeat visits (keeping latest order)
+        let mut dedup: Vec<i64> = Vec::new();
+        for id in ids {
+            if let Some(pos) = dedup.iter().position(|x| *x == id) {
+                dedup.remove(pos);
+            }
+            dedup.push(id);
+        }
+
+        let mut cards: Vec<WordCard> = Vec::new();
+        for id in dedup {
+            if let Ok(card) = self.build_word_card(id) {
+                cards.push(card);
+            }
+        }
+        Ok(cards)
+    }
+
     fn pick_due_review_word(&self, exclude_id: Option<i64>) -> Result<Option<i64>, String> {
         let now = now_sec();
         let excl = exclude_id.unwrap_or(-1);
@@ -1131,6 +1306,7 @@ impl WordMemoryStore {
                 return Ok(NextCardResponse {
                     is_spot_check: true,
                     spot_check_source: Some(source.to_string()),
+                    card_source: "spot_check".to_string(),
                     card,
                     choices,
                     correct_option_id: Some(correct_id),
@@ -1150,22 +1326,57 @@ impl WordMemoryStore {
             .unwrap_or(None)
             .unwrap_or(0);
 
-        let chosen_id = if force_refresh {
-            // Explicit refresh -> fresh rank-weighted random word (unlearned preferred, fallback all)
-            self.pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
-                .or(self.pick_rank_weighted_word(&settings.wordlist_filter, false, excl)?)
-                .or(self.pick_rank_weighted_word("all", false, None)?)
-        } else {
-            let due_id = self.pick_due_review_word(excl)?;
-            let want_due = due_id.is_some()
-                && (today_new >= settings.daily_new_words || rng.gen_bool(0.55));
-            if want_due {
-                due_id
+        let (chosen_id, card_source) = if force_refresh {
+            // Explicit refresh -> fresh rank-weighted random word (still allows small chance of error book)
+            let err_hit = settings.error_review_probability > 0
+                && rng.gen_range(0..100) < (settings.error_review_probability / 2).max(1);
+            if err_hit {
+                if let Some(eid) = self.pick_error_book_word(excl)? {
+                    (Some(eid), "error_book".to_string())
+                } else {
+                    let wid = self
+                        .pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
+                        .or(self.pick_rank_weighted_word(&settings.wordlist_filter, false, excl)?)
+                        .or(self.pick_rank_weighted_word("all", false, None)?);
+                    (wid, "new".to_string())
+                }
             } else {
-                self.pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
-                    .or(due_id)
+                let wid = self
+                    .pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
                     .or(self.pick_rank_weighted_word(&settings.wordlist_filter, false, excl)?)
-                    .or(self.pick_rank_weighted_word("all", false, None)?)
+                    .or(self.pick_rank_weighted_word("all", false, None)?);
+                (wid, "new".to_string())
+            }
+        } else {
+            // Randomly inject unresolved words from error_logs according to configured probability
+            let inject_error = settings.error_review_probability > 0
+                && rng.gen_range(0..100) < settings.error_review_probability;
+            let error_pick = if inject_error {
+                self.pick_error_book_word(excl)?
+            } else {
+                None
+            };
+
+            if let Some(eid) = error_pick {
+                (Some(eid), "error_book".to_string())
+            } else {
+                let due_id = self.pick_due_review_word(excl)?;
+                let want_due = due_id.is_some()
+                    && (today_new >= settings.daily_new_words || rng.gen_bool(0.5));
+                if want_due {
+                    (due_id, "review".to_string())
+                } else if let Some(nid) =
+                    self.pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
+                {
+                    (Some(nid), "new".to_string())
+                } else if let Some(did) = due_id {
+                    (Some(did), "review".to_string())
+                } else {
+                    let wid = self
+                        .pick_rank_weighted_word(&settings.wordlist_filter, false, excl)?
+                        .or(self.pick_rank_weighted_word("all", false, None)?);
+                    (wid, "new".to_string())
+                }
             }
         };
 
@@ -1176,6 +1387,7 @@ impl WordMemoryStore {
         Ok(NextCardResponse {
             is_spot_check: false,
             spot_check_source: None,
+            card_source,
             card,
             choices: Vec::new(),
             correct_option_id: None,

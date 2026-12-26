@@ -1,36 +1,35 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   RefreshCw,
   Sparkles,
   XCircle,
 } from 'lucide-react';
-import type { DashboardStats, NextCardData, RevealMode } from '../types';
+import type { DashboardStats, NextCardData, RevealMode, WordCard } from '../types';
 import { getLocalToday, invokeWordCommand } from '../hooks/useOboxHost';
 
 interface StudyViewProps {
+  isActive: boolean;
   dashboard: DashboardStats | null;
   onDashboardUpdate: (stats: DashboardStats) => void;
   onError: (msg: string) => void;
 }
 
-const RATING_META = [
-  { rating: 1, title: '忘记', cls: 'is-again', key: '1' },
-  { rating: 2, title: '困难', cls: 'is-hard', key: '2' },
-  { rating: 3, title: '记得', cls: 'is-good', key: '3' },
-  { rating: 4, title: '简单', cls: 'is-easy', key: '4' },
-];
-
 export const StudyView: React.FC<StudyViewProps> = ({
+  isActive,
   dashboard,
   onDashboardUpdate,
   onError,
 }) => {
-  const [nextData, setNextData] = useState<NextCardData | null>(null);
+  const [liveData, setLiveData] = useState<NextCardData | null>(null);
+  const [historyCards, setHistoryCards] = useState<WordCard[]>([]);
+  const [historyCursor, setHistoryCursor] = useState<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
 
-  // Per-card visibility state: ALWAYS defaults to 'hidden' on every new/refreshed card
+  // Per-card visibility state: ALWAYS defaults to 'hidden' on every new/refreshed/previous card
   const [revealMode, setRevealMode] = useState<RevealMode>('hidden');
   const [revealedPosSet, setRevealedPosSet] = useState<Record<number, boolean>>({});
   const [examplePeeked, setExamplePeeked] = useState<boolean>(false);
@@ -39,12 +38,23 @@ export const StudyView: React.FC<StudyViewProps> = ({
   const [spotSelectedId, setSpotSelectedId] = useState<string | null>(null);
   const [spotSubmitted, setSpotSubmitted] = useState<boolean>(false);
 
-  const resetCardState = useCallback(() => {
+  const resetCardVisibility = useCallback(() => {
     setRevealMode('hidden');
     setRevealedPosSet({});
     setExamplePeeked(false);
+  }, []);
+
+  const resetAllCardState = useCallback(() => {
+    resetCardVisibility();
     setSpotSelectedId(null);
     setSpotSubmitted(false);
+  }, [resetCardVisibility]);
+
+  const appendHistoryCard = useCallback((card: WordCard) => {
+    setHistoryCards((prev) => {
+      const filtered = prev.filter((item) => item.id !== card.id);
+      return [...filtered, card];
+    });
   }, []);
 
   const fetchNextCard = useCallback(
@@ -60,8 +70,9 @@ export const StudyView: React.FC<StudyViewProps> = ({
           },
         );
         if (res?.data) {
-          setNextData(res.data);
-          resetCardState();
+          setLiveData(res.data);
+          setHistoryCursor(null);
+          resetAllCardState();
         }
       } catch (err) {
         onError(err instanceof Error ? err.message : String(err));
@@ -69,58 +80,156 @@ export const StudyView: React.FC<StudyViewProps> = ({
         setLoading(false);
       }
     },
-    [onError, resetCardState],
+    [onError, resetAllCardState],
   );
 
+  // Initial load: fetch today's history (for Previous button) + first live card
   useEffect(() => {
-    void fetchNextCard(false);
-  }, [fetchNextCard]);
-
-  const handleRate = useCallback(
-    async (rating: number) => {
-      if (!nextData || nextData.isSpotCheck || submitting) return;
-      setSubmitting(true);
+    let active = true;
+    const init = async () => {
+      setLoading(true);
       try {
-        const res = await invokeWordCommand<{ ok: boolean; dashboard?: DashboardStats }>(
-          'wordMemory.submitReview',
-          {
-            wordId: nextData.card.id,
-            rating,
+        const [histRes, nextRes] = await Promise.all([
+          invokeWordCommand<{ ok: boolean; history: WordCard[] }>('wordMemory.getTodayHistory', {
             today: getLocalToday(),
-          },
-        );
-        if (res?.dashboard) {
-          onDashboardUpdate(res.dashboard);
+          }).catch(() => ({ ok: true, history: [] as WordCard[] })),
+          invokeWordCommand<{ ok: boolean; data: NextCardData }>('wordMemory.nextCard', {
+            today: getLocalToday(),
+            refresh: false,
+          }),
+        ]);
+        if (!active) return;
+        if (Array.isArray(histRes?.history)) {
+          setHistoryCards(histRes.history);
         }
-        await fetchNextCard(false, nextData.card.id);
+        if (nextRes?.data) {
+          setLiveData(nextRes.data);
+          setHistoryCursor(null);
+          resetAllCardState();
+        }
       } catch (err) {
-        onError(err instanceof Error ? err.message : String(err));
+        if (active) {
+          onError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setSubmitting(false);
+        if (active) setLoading(false);
       }
-    },
-    [fetchNextCard, nextData, onDashboardUpdate, onError, submitting],
-  );
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [onError, resetAllCardState]);
+
+  const inUnfinishedSpotCheck =
+    historyCursor === null && Boolean(liveData?.isSpotCheck) && !spotSubmitted;
+
+  const canGoPrevious = (() => {
+    if (loading || submitting || inUnfinishedSpotCheck) return false;
+    if (historyCursor === null) {
+      return historyCards.length > 0;
+    }
+    return historyCursor > 0;
+  })();
+
+  const handlePrevious = useCallback(() => {
+    if (!canGoPrevious) return;
+    if (historyCursor === null) {
+      // Stepping back from live card (or after a completed spot-check) into today's studied history
+      const lastIdx = historyCards.length - 1;
+      if (lastIdx >= 0) {
+        setHistoryCursor(lastIdx);
+        resetCardVisibility();
+      }
+    } else if (historyCursor > 0) {
+      setHistoryCursor(historyCursor - 1);
+      resetCardVisibility();
+    }
+  }, [canGoPrevious, historyCards.length, historyCursor, resetCardVisibility]);
+
+  const handleNext = useCallback(async () => {
+    if (loading || submitting) return;
+
+    // 1. If browsing earlier today's history, step forward cleanly
+    if (historyCursor !== null) {
+      if (historyCursor < historyCards.length - 1) {
+        setHistoryCursor(historyCursor + 1);
+        resetCardVisibility();
+        return;
+      }
+      // Reached end of history: return to live card (or load next if spot-check was already completed)
+      if (liveData && !liveData.isSpotCheck) {
+        setHistoryCursor(null);
+        resetCardVisibility();
+        return;
+      }
+      await fetchNextCard(false, liveData?.card.id);
+      return;
+    }
+
+    if (!liveData) return;
+
+    // 2. Completed spot-check -> continue to next study card
+    if (liveData.isSpotCheck) {
+      if (!spotSubmitted) return;
+      await fetchNextCard(false, liveData.card.id);
+      return;
+    }
+
+    // 3. Regular study card -> mark studied in SQLite, push to today's history, load next card
+    setSubmitting(true);
+    try {
+      const res = await invokeWordCommand<{
+        ok: boolean;
+        card?: WordCard;
+        dashboard?: DashboardStats;
+      }>('wordMemory.markStudied', {
+        wordId: liveData.card.id,
+        today: getLocalToday(),
+      });
+      appendHistoryCard(res?.card ?? liveData.card);
+      if (res?.dashboard) {
+        onDashboardUpdate(res.dashboard);
+      }
+      await fetchNextCard(false, liveData.card.id);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }, [
+    appendHistoryCard,
+    fetchNextCard,
+    historyCards.length,
+    historyCursor,
+    liveData,
+    loading,
+    onDashboardUpdate,
+    onError,
+    resetCardVisibility,
+    spotSubmitted,
+    submitting,
+  ]);
 
   const handleSpotSelect = useCallback(
     async (optionId: string) => {
-      if (!nextData || !nextData.isSpotCheck || spotSubmitted || submitting) return;
+      if (!liveData || !liveData.isSpotCheck || spotSubmitted || submitting) return;
       setSpotSelectedId(optionId);
       setSpotSubmitted(true);
       setSubmitting(true);
 
-      const chosen = nextData.choices.find((c) => c.id === optionId);
-      const correctOpt = nextData.choices.find((c) => c.id === nextData.correctOptionId);
-      const isCorrect = optionId === nextData.correctOptionId;
+      const chosen = liveData.choices.find((c) => c.id === optionId);
+      const correctOpt = liveData.choices.find((c) => c.id === liveData.correctOptionId);
+      const isCorrect = optionId === liveData.correctOptionId;
 
       try {
         const res = await invokeWordCommand<{ ok: boolean; dashboard?: DashboardStats }>(
           'wordMemory.submitSpotCheck',
           {
-            wordId: nextData.card.id,
+            wordId: liveData.card.id,
             correct: isCorrect,
             chosenMeaning: chosen?.text ?? '',
-            correctMeaning: correctOpt?.text ?? nextData.card.summaryMeaning,
+            correctMeaning: correctOpt?.text ?? liveData.card.summaryMeaning,
             today: getLocalToday(),
           },
         );
@@ -133,21 +242,37 @@ export const StudyView: React.FC<StudyViewProps> = ({
         setSubmitting(false);
       }
     },
-    [nextData, onDashboardUpdate, onError, spotSubmitted, submitting],
+    [liveData, onDashboardUpdate, onError, spotSubmitted, submitting],
   );
 
-  // Keyboard shortcuts for fast study flow
+  // Keyboard shortcuts (active ONLY while 学习 tab is visible)
   useEffect(() => {
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (!nextData || loading || submitting) return;
+      if (loading || submitting) return;
 
-      if (nextData.isSpotCheck) {
-        if (spotSubmitted && (e.key === 'Enter' || e.key === ' ')) {
+      if (inUnfinishedSpotCheck) {
+        // Block ArrowLeft / Next during unfinished random test
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        if (canGoPrevious) {
           e.preventDefault();
-          void fetchNextCard(false, nextData.card.id);
+          handlePrevious();
         }
+        return;
+      }
+
+      if (e.key === 'ArrowRight' || e.key === 'Enter') {
+        e.preventDefault();
+        void handleNext();
+        return;
+      }
+
+      if (historyCursor === null && liveData?.isSpotCheck) {
         return;
       }
 
@@ -156,23 +281,31 @@ export const StudyView: React.FC<StudyViewProps> = ({
         setRevealMode((prev) =>
           prev === 'hidden' ? 'pos' : prev === 'pos' ? 'full' : 'hidden',
         );
-      } else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
+      } else if ((e.key === 'r' || e.key === 'R') && historyCursor === null && liveData) {
         e.preventDefault();
-        void handleRate(Number(e.key));
-      } else if (e.key === 'r' || e.key === 'R') {
-        e.preventDefault();
-        void fetchNextCard(true, nextData.card.id);
+        void fetchNextCard(true, liveData.card.id);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fetchNextCard, handleRate, loading, nextData, spotSubmitted, submitting]);
+  }, [
+    canGoPrevious,
+    fetchNextCard,
+    handleNext,
+    handlePrevious,
+    historyCursor,
+    inUnfinishedSpotCheck,
+    isActive,
+    liveData,
+    loading,
+    submitting,
+  ]);
 
   const goal = dashboard?.settings.dailyGoal ?? 30;
   const done = dashboard?.todayTotalDone ?? 0;
   const pct = Math.min(100, Math.round((done / Math.max(1, goal)) * 100));
 
-  if (loading && !nextData) {
+  if (loading && !liveData && historyCursor === null) {
     return (
       <div className="wm-study-stage">
         <div className="wm-card">
@@ -185,7 +318,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
     );
   }
 
-  if (!nextData) {
+  if (!liveData && historyCursor === null) {
     return (
       <div className="wm-study-stage">
         <div className="wm-panel wm-empty-state">
@@ -202,11 +335,10 @@ export const StudyView: React.FC<StudyViewProps> = ({
     );
   }
 
-  const { card } = nextData;
-
-  // Inline Random Spot-Check Mode
-  if (nextData.isSpotCheck) {
-    const isCorrect = spotSubmitted && spotSelectedId === nextData.correctOptionId;
+  // Inline Random Spot-Check Mode (judges memory automatically)
+  if (historyCursor === null && liveData && liveData.isSpotCheck) {
+    const { card } = liveData;
+    const isCorrect = spotSubmitted && spotSelectedId === liveData.correctOptionId;
     return (
       <div className="wm-study-stage">
         <div className="wm-progress-strip">
@@ -225,7 +357,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <Sparkles size={14} />
               随机抽查 ·{' '}
-              {nextData.spotCheckSource === 'history' ? '历史记忆回顾' : '今日学习巩固'}
+              {liveData.spotCheckSource === 'history' ? '历史记忆回顾' : '今日学习检验'}
             </span>
             <span className="wm-rank-caption">
               {card.wordlist} · #{card.rank}
@@ -238,9 +370,9 @@ export const StudyView: React.FC<StudyViewProps> = ({
           </div>
 
           <div className="wm-choice-list">
-            {nextData.choices.map((opt, idx) => {
+            {liveData.choices.map((opt, idx) => {
               const isSelected = spotSelectedId === opt.id;
-              const isRightOpt = opt.id === nextData.correctOptionId;
+              const isRightOpt = opt.id === liveData.correctOptionId;
               let cls = 'wm-choice-btn';
               if (spotSubmitted) {
                 if (isRightOpt) cls += ' is-correct';
@@ -267,44 +399,81 @@ export const StudyView: React.FC<StudyViewProps> = ({
           </div>
 
           {spotSubmitted && (
-            <>
-              <div className="wm-example-box">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                  {isCorrect ? (
-                    <span className="wm-status-ok">
-                      <CheckCircle2 size={14} /> 抽查通过，记忆曲线已巩固
-                    </span>
-                  ) : (
-                    <span className="wm-status-bad">
-                      <XCircle size={14} /> 回答有误，已自动记录到错题本
-                    </span>
-                  )}
-                </div>
-                {card.exampleEn && <div className="wm-example-en">{card.exampleEn}</div>}
-                {card.exampleZh && <div className="wm-example-zh">{card.exampleZh}</div>}
+            <div className="wm-example-box">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 4,
+                }}
+              >
+                {isCorrect ? (
+                  <span className="wm-status-ok">
+                    <CheckCircle2 size={14} /> 抽查通过，记忆曲线已自动巩固
+                  </span>
+                ) : (
+                  <span className="wm-status-bad">
+                    <XCircle size={14} /> 回答有误，已自动记入错题本并缩短复习间隔
+                  </span>
+                )}
               </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <button
-                  type="button"
-                  className="wm-btn-primary"
-                  onClick={() => void fetchNextCard(false, card.id)}
-                >
-                  继续学习
-                </button>
-              </div>
-            </>
+              {card.exampleEn && <div className="wm-example-en">{card.exampleEn}</div>}
+              {card.exampleZh && <div className="wm-example-zh">{card.exampleZh}</div>}
+            </div>
           )}
+        </div>
+
+        {/* Navigation bar: Previous is DISABLED during test, ENABLED once test is submitted */}
+        <div className="wm-nav-action-bar">
+          <button
+            type="button"
+            className="wm-nav-step-btn"
+            disabled={!canGoPrevious}
+            onClick={handlePrevious}
+            title={
+              inUnfinishedSpotCheck
+                ? '随机抽查进行中，完成答题后可回顾上一个'
+                : '回顾今天之前学习的单词 (快捷键 ←)'
+            }
+          >
+            <ArrowLeft size={15} />
+            上一个
+          </button>
+
+          <button
+            type="button"
+            className="wm-nav-step-btn is-primary"
+            disabled={!spotSubmitted || loading || submitting}
+            onClick={() => void handleNext()}
+          >
+            继续学习
+            <ArrowRight size={15} />
+          </button>
         </div>
       </div>
     );
   }
 
-  // Standard Compact Flashcard Mode
-  const defs = card.definitions.length > 0 ? card.definitions : [{ pos: 'def', zh: card.summaryMeaning, en: '' }];
+  // Standard Compact Flashcard Mode (either live card or today's history card)
+  const isViewingHistory = historyCursor !== null;
+  const activeCard = isViewingHistory ? historyCards[historyCursor] : liveData!.card;
+  const defs =
+    activeCard.definitions.length > 0
+      ? activeCard.definitions
+      : [{ pos: 'def', zh: activeCard.summaryMeaning, en: '' }];
+
   const togglePosReveal = (index: number) => {
     setRevealedPosSet((prev) => ({ ...prev, [index]: !prev[index] }));
   };
+
+  const cardTagText = isViewingHistory
+    ? `回顾今日 · ${historyCursor + 1}/${historyCards.length}`
+    : liveData?.cardSource === 'error_book'
+      ? '错题巩固'
+      : liveData?.cardSource === 'review'
+        ? '复习巩固'
+        : '新词学习';
 
   return (
     <div className="wm-study-stage">
@@ -325,24 +494,28 @@ export const StudyView: React.FC<StudyViewProps> = ({
         {/* Row 1: Word + Phonetic + Rank & Refresh */}
         <div className="wm-card-top">
           <div className="wm-word-line">
-            <span className="wm-word-text">{card.word}</span>
-            {card.phonetic && <span className="wm-phonetic">/{card.phonetic}/</span>}
+            <span className="wm-word-text">{activeCard.word}</span>
+            {activeCard.phonetic && (
+              <span className="wm-phonetic">/{activeCard.phonetic}/</span>
+            )}
           </div>
 
           <div className="wm-card-meta-actions">
             <span className="wm-rank-caption">
-              {card.wordlist} · #{card.rank}
+              {activeCard.wordlist} · #{activeCard.rank}
             </span>
-            <button
-              type="button"
-              className="wm-icon-btn"
-              disabled={loading || submitting}
-              onClick={() => void fetchNextCard(true, card.id)}
-              title="按词频加权随机切换下一个单词 (快捷键 R)"
-            >
-              <RefreshCw size={13} />
-              换一词
-            </button>
+            {!isViewingHistory && (
+              <button
+                type="button"
+                className="wm-icon-btn"
+                disabled={loading || submitting}
+                onClick={() => void fetchNextCard(true, activeCard.id)}
+                title="按词频加权随机切换下一个单词 (快捷键 R)"
+              >
+                <RefreshCw size={13} />
+                换一词
+              </button>
+            )}
           </div>
         </div>
 
@@ -378,14 +551,16 @@ export const StudyView: React.FC<StudyViewProps> = ({
             </button>
           </div>
 
-          <span className="wm-fsrs-caption">
-            {card.reps > 0
-              ? `记忆稳定度 ${card.stability.toFixed(1)}d · 回忆率 ${card.retrievability}%`
-              : '新词 · FSRS-5'}
+          <span
+            className={`wm-card-source-label ${
+              !isViewingHistory && liveData?.cardSource === 'error_book' ? 'is-error-book' : ''
+            }`}
+          >
+            {cardTagText}
           </span>
         </div>
 
-        {/* Definitions List */}
+        {/* Definitions List (genuine grammatical POS only) */}
         <div className="wm-def-list">
           {defs.map((item, idx) => {
             if (revealMode === 'hidden') {
@@ -435,10 +610,17 @@ export const StudyView: React.FC<StudyViewProps> = ({
         <div className="wm-example-box">
           {revealMode === 'full' || (revealMode === 'pos' && examplePeeked) ? (
             <>
-              {card.exampleEn && <div className="wm-example-en">{card.exampleEn}</div>}
-              {card.exampleZh && <div className="wm-example-zh">{card.exampleZh}</div>}
-              {card.inflection && (
-                <div className="wm-inflection-note">词形：{card.inflection}</div>
+              {activeCard.exampleEn && (
+                <div className="wm-example-en">{activeCard.exampleEn}</div>
+              )}
+              {activeCard.exampleZh && (
+                <div className="wm-example-zh">{activeCard.exampleZh}</div>
+              )}
+              {activeCard.inflection && (
+                <div className="wm-inflection-note">词形：{activeCard.inflection}</div>
+              )}
+              {revealMode === 'full' && activeCard.domainDef && (
+                <div className="wm-inflection-note">专业/缩写补充：{activeCard.domainDef}</div>
               )}
             </>
           ) : revealMode === 'pos' ? (
@@ -452,34 +634,52 @@ export const StudyView: React.FC<StudyViewProps> = ({
             </button>
           ) : (
             <>
-              <span className="wm-skeleton" style={{ width: '92%', height: 14 }} aria-hidden="true" />
-              <span className="wm-skeleton" style={{ width: '68%', height: 13 }} aria-hidden="true" />
+              <span
+                className="wm-skeleton"
+                style={{ width: '92%', height: 14 }}
+                aria-hidden="true"
+              />
+              <span
+                className="wm-skeleton"
+                style={{ width: '68%', height: 13 }}
+                aria-hidden="true"
+              />
             </>
           )}
         </div>
       </article>
 
-      {/* FSRS-5 Memory Rating Bar */}
-      <div className="wm-rating-bar">
-        {RATING_META.map((meta) => {
-          const preview = card.previews.find((p) => p.rating === meta.rating);
-          return (
-            <button
-              key={meta.rating}
-              type="button"
-              className={`wm-rate-btn ${meta.cls}`}
-              disabled={loading || submitting}
-              onClick={() => void handleRate(meta.rating)}
-            >
-              <span className="wm-rate-title">{meta.title}</span>
-              <span className="wm-rate-sub">{preview?.label ?? '—'}</span>
-            </button>
-          );
-        })}
+      {/* Previous / Next Navigation Bar (no manual Again/Hard/Good/Easy buttons) */}
+      <div className="wm-nav-action-bar">
+        <button
+          type="button"
+          className="wm-nav-step-btn"
+          disabled={!canGoPrevious}
+          onClick={handlePrevious}
+          title="回顾今天之前学习的单词 (快捷键 ←)"
+        >
+          <ArrowLeft size={15} />
+          上一个
+        </button>
+
+        <button
+          type="button"
+          className="wm-nav-step-btn is-primary"
+          disabled={loading || submitting}
+          onClick={() => void handleNext()}
+          title="学习下一个单词 (快捷键 → / Enter)"
+        >
+          {isViewingHistory
+            ? historyCursor < historyCards.length - 1
+              ? '下一个回顾'
+              : '返回当前学习'
+            : '下一个'}
+          <ArrowRight size={15} />
+        </button>
       </div>
 
       <div className="wm-shortcut-hint">
-        快捷键：Space 切换显示模式 · 1-4 记忆反馈 · R 加权换一词
+        快捷键：Space 切换显示模式 · ← 上一个 · → / Enter 下一个 · R 换一词
       </div>
     </div>
   );

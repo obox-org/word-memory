@@ -12,6 +12,8 @@
     "commands": [
       { "command": "wordMemory.getDashboard", "title": "Get Word Memory Dashboard" },
       { "command": "wordMemory.nextCard", "title": "Get Next Study Card" },
+      { "command": "wordMemory.markStudied", "title": "Mark Word Studied" },
+      { "command": "wordMemory.getTodayHistory", "title": "Get Today Study History" },
       { "command": "wordMemory.submitReview", "title": "Submit Word Review" },
       { "command": "wordMemory.submitSpotCheck", "title": "Submit Spot Check Answer" },
       { "command": "wordMemory.generateQuiz", "title": "Generate 10-Word Quiz" },
@@ -24,6 +26,71 @@
       { "command": "wordMemory.importCsv", "title": "Import Vocabulary CSV" },
       { "command": "wordMemory.checkDueReminders", "title": "Check Due Study Reminders" },
       { "command": "wordMemory.triggerTestReminder", "title": "Trigger Test Study Reminder" }
+    ],
+    "settings": [
+      {
+        "key": "wordMemory.dailyGoal",
+        "section": "extensions",
+        "title": "每日学习目标（总词数）",
+        "description": "每天计划完成的总单词数（包含新词学习与复习巩固）",
+        "type": "number",
+        "defaultValue": 30,
+        "min": 5,
+        "max": 500,
+        "step": 5
+      },
+      {
+        "key": "wordMemory.dailyNewWords",
+        "section": "extensions",
+        "title": "每日学习新词数",
+        "description": "每天计划学习的新单词数量上限",
+        "type": "number",
+        "defaultValue": 20,
+        "min": 1,
+        "max": 300,
+        "step": 5
+      },
+      {
+        "key": "wordMemory.wordlistFilter",
+        "section": "extensions",
+        "title": "优先学习词表",
+        "description": "选择学习与测试时的词库范围",
+        "type": "select",
+        "defaultValue": "all",
+        "options": [
+          { "value": "all", "label": "全部词库（NGSL 1.2 + TSL 1.2）" },
+          { "value": "NGSL 1.2", "label": "仅 NGSL 1.2 通用核心词" },
+          { "value": "TSL 1.2", "label": "仅 TSL 1.2 托业商务词" }
+        ]
+      },
+      {
+        "key": "wordMemory.errorReviewProbability",
+        "section": "extensions",
+        "title": "学习穿插错题本概率 (%)",
+        "description": "学习过程中随机穿插未掌握错题本单词的概率",
+        "type": "number",
+        "defaultValue": 25,
+        "min": 0,
+        "max": 60,
+        "step": 5
+      },
+      {
+        "key": "wordMemory.reminderTimes",
+        "section": "extensions",
+        "title": "每日定时提醒时间",
+        "description": "支持设置多个时间，用逗号分隔（24小时制，如 09:00, 12:30, 21:00；留空则关闭提醒）",
+        "type": "string",
+        "defaultValue": "09:00, 21:00",
+        "placeholder": "09:00, 12:30, 21:00"
+      },
+      {
+        "key": "wordMemory.weekendRest",
+        "section": "extensions",
+        "title": "周末休息不提醒",
+        "description": "开启后，周六与周日自动跳过每日学习提醒",
+        "type": "boolean",
+        "defaultValue": true
+      }
     ],
     "apps": [
       {

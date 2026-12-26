@@ -1,6 +1,6 @@
 export type LocaleCode = 'zh-CN' | 'en-US';
 
-export type NavTab = 'study' | 'quiz' | 'lexicon' | 'settings';
+export type NavTab = 'study' | 'quiz' | 'lexicon';
 
 export type RevealMode = 'hidden' | 'pos' | 'full';
 
@@ -51,6 +51,7 @@ export interface ChoiceOption {
 export interface NextCardData {
   isSpotCheck: boolean;
   spotCheckSource: 'today' | 'history' | null;
+  cardSource: 'new' | 'review' | 'error_book' | 'spot_check';
   card: WordCard;
   choices: ChoiceOption[];
   correctOptionId: string | null;
@@ -62,6 +63,7 @@ export interface SettingsData {
   reminderTimes: string[];
   weekendRest: boolean;
   wordlistFilter: string;
+  errorReviewProbability: number;
 }
 
 export interface DashboardStats {
