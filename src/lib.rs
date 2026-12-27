@@ -380,6 +380,10 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                     .map(tts::normalize_engine_mode)
                     .unwrap_or(settings.speech_engine);
 
+                let play_native = p
+                    .get("playNative")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 match tts::synthesize_local_speech(
                     raw_text,
                     phonetic,
@@ -389,20 +393,47 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                     |w| guard.lookup_word_phonetic(w),
                 ) {
                     Ok(audio) => {
-                        let b64 = tts::encode_base64(&audio.wav_bytes);
+                        let duration_ms = tts::wav_duration_ms(&audio.wav_bytes);
                         let probe = tts::detect_os_tts();
-                        Ok(json!({
-                            "ok": true,
-                            "dataUrl": format!("data:audio/wav;base64,{b64}"),
-                            "engine": audio.engine,
-                            "engineLabel": audio.engine_label,
-                            "fallbackUsed": audio.fallback_used,
-                            "cached": audio.cached,
-                            "osTtsAvailable": probe.available
-                        }))
+                        let played_natively =
+                            play_native && tts::play_wav_natively(&audio.wav_bytes);
+                        if played_natively {
+                            Ok(json!({
+                                "ok": true,
+                                "playedNatively": true,
+                                "durationMs": duration_ms,
+                                "engine": audio.engine,
+                                "engineLabel": audio.engine_label,
+                                "fallbackUsed": audio.fallback_used,
+                                "cached": audio.cached,
+                                "osTtsAvailable": probe.available
+                            }))
+                        } else {
+                            let b64 = tts::encode_base64(&audio.wav_bytes);
+                            Ok(json!({
+                                "ok": true,
+                                "playedNatively": false,
+                                "durationMs": duration_ms,
+                                "dataUrl": format!("data:audio/wav;base64,{b64}"),
+                                "engine": audio.engine,
+                                "engineLabel": audio.engine_label,
+                                "fallbackUsed": audio.fallback_used,
+                                "cached": audio.cached,
+                                "osTtsAvailable": probe.available
+                            }))
+                        }
                     }
                     Err(err) => Ok(json!({ "ok": false, "error": err })),
                 }
+            }),
+    );
+
+    // 12a. wordMemory.stopSpeech (Stop any active native OS audio playback)
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.stopSpeech", move |_args| {
+                tts::stop_native_playback();
+                Ok(json!({ "ok": true }))
             }),
     );
 
@@ -608,7 +639,9 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
     }))
 }
 
-fn deactivate_ext() {}
+fn deactivate_ext() {
+    tts::stop_native_playback();
+}
 
 obox_export_extension!(activate_ext, deactivate_ext);
 

@@ -58,12 +58,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
       if (!text.trim()) return;
       setSpeakingKey(key);
       try {
-        await speakText(text, accent, { phonetic, engineMode: speechEngineMode });
+        await speakText(text, accent, { phonetic, engineMode: speechEngineMode, onError });
       } finally {
         setSpeakingKey((prev) => (prev === key ? null : prev));
       }
     },
-    [accent, speechEngineMode],
+    [accent, onError, speechEngineMode],
   );
 
   const startQuiz = useCallback(async () => {

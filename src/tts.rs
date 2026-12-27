@@ -199,7 +199,7 @@ where
     // Scheme 2 (OS Native Offline TTS) when mode is "auto" or "os_tts" AND probe says available
     if mode != "ipa_synth" && probe.available {
         let cache_key = format!(
-            "os2_{}_{}_{:016x}.wav",
+            "os3_{}_{}_{:016x}.wav",
             probe.backend,
             clean_accent,
             fnv1a_64(text.as_bytes())
@@ -256,6 +256,93 @@ where
 // ============================================================================
 
 #[cfg(target_os = "windows")]
+mod win_audio {
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundA(psz_sound: *const u8, hmod: *mut c_void, fdw_sound: u32) -> i32;
+    }
+
+    fn active_buffer() -> &'static Mutex<Vec<u8>> {
+        static BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+        BUF.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn play_wav_bytes(wav: &[u8]) -> bool {
+        if wav.len() <= 44 {
+            return false;
+        }
+        let Ok(mut guard) = active_buffer().lock() else {
+            return false;
+        };
+        unsafe {
+            PlaySoundA(std::ptr::null(), std::ptr::null_mut(), 0);
+        }
+        guard.clear();
+        guard.extend_from_slice(wav);
+        let ok = unsafe {
+            PlaySoundA(
+                guard.as_ptr(),
+                std::ptr::null_mut(),
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            ) != 0
+        };
+        if !ok {
+            guard.clear();
+        }
+        ok
+    }
+
+    pub fn stop() {
+        if let Ok(mut guard) = active_buffer().lock() {
+            unsafe {
+                PlaySoundA(std::ptr::null(), std::ptr::null_mut(), 0);
+            }
+            guard.clear();
+        }
+    }
+}
+
+/// Play a verified PCM WAV directly via OS native audio mixer on Windows (bypasses browser/iframe audio quirks).
+pub fn play_wav_natively(wav_bytes: &[u8]) -> bool {
+    if !is_valid_wav(wav_bytes) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return win_audio::play_wav_bytes(wav_bytes);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = wav_bytes;
+        false
+    }
+}
+
+/// Stop any active native OS audio playback.
+pub fn stop_native_playback() {
+    #[cfg(target_os = "windows")]
+    {
+        win_audio::stop();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&bytes)
+}
+
+#[cfg(target_os = "windows")]
 fn hidden_powershell_cmd() -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -274,8 +361,7 @@ fn hidden_powershell_cmd() -> std::process::Command {
 
 #[cfg(target_os = "windows")]
 fn probe_os_tts_uncached() -> OsTtsProbe {
-    let script = r#"
-$ErrorActionPreference = 'Stop'
+    let script = r#"$ErrorActionPreference = 'Stop'
 $voices = @()
 try {
   Add-Type -AssemblyName System.Speech
@@ -294,11 +380,12 @@ try {
     }
   } catch {}
 }
-$voices -join "`n"
-"#;
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$voices -join [Environment]::NewLine"#;
 
     let mut cmd = hidden_powershell_cmd();
-    cmd.arg("-Command").arg(script);
+    cmd.arg("-EncodedCommand")
+        .arg(encode_powershell_utf16le_base64(script));
     if let Ok(output) = cmd.output() {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -355,7 +442,6 @@ $voices -join "`n"
             }
         }
     }
-
     OsTtsProbe {
         available: false,
         backend: "none".to_string(),
@@ -370,9 +456,8 @@ fn synthesize_os_tts_wav(_backend: &str, text: &str, accent: &str) -> Result<Vec
     let out_path = unique_temp_wav_path();
     let out_str = out_path.to_string_lossy().to_string();
 
-    // Text and output path are passed strictly via environment variables (zero script injection)
-    let script = r#"
-$ErrorActionPreference = 'Stop'
+    // Text and output path are passed strictly via environment variables; script via UTF-16LE -EncodedCommand
+    let script = r#"$ErrorActionPreference = 'Stop'
 $text = $env:OBOX_TTS_TEXT
 $accent = $env:OBOX_TTS_ACCENT
 $outPath = $env:OBOX_TTS_OUT
@@ -392,7 +477,12 @@ try {
   }
   $synth.Rate = -1
   $synth.Volume = 100
-  $synth.SetOutputToWaveFile($outPath)
+  $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(
+    22050,
+    [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,
+    [System.Speech.AudioFormat.AudioChannel]::Mono
+  )
+  $synth.SetOutputToWaveFile($outPath, $fmt)
   $synth.Speak($text)
   $synth.SetOutputToNull()
   $synth.Dispose()
@@ -403,21 +493,23 @@ try {
 if (-not $done) {
   $voice = New-Object -ComObject SAPI.SpVoice
   $stream = New-Object -ComObject SAPI.SpFileStream
+  $format = New-Object -ComObject SAPI.SpAudioFormat
+  $format.Type = 22
+  $stream.Format = $format
   $stream.Open($outPath, 3, $false)
   $voice.AudioOutputStream = $stream
   $voice.Rate = -1
   $voice.Volume = 100
   $null = $voice.Speak($text, 0)
   $stream.Close()
-}
-"#;
+}"#;
 
     let mut cmd = hidden_powershell_cmd();
     cmd.env("OBOX_TTS_TEXT", text)
         .env("OBOX_TTS_ACCENT", accent)
         .env("OBOX_TTS_OUT", &out_str)
-        .arg("-Command")
-        .arg(script);
+        .arg("-EncodedCommand")
+        .arg(encode_powershell_utf16le_base64(script));
 
     let status = cmd.status().map_err(|e| format!("Windows SAPI spawn failed: {e}"));
     let result = match status {
@@ -1402,8 +1494,95 @@ fn encode_pcm16_wav(samples: &[f64], sample_rate: u32) -> Vec<u8> {
     out
 }
 
+/// Parse standard PCM RIFF WAVE chunks and measure duration (ms) + peak sample amplitude.
+pub fn parse_pcm_wav_info(bytes: &[u8]) -> Option<(u64, usize, i32)> {
+    if bytes.len() <= 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut audio_format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut byte_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+        if chunk_id == b"fmt " && payload_end - payload_start >= 16 {
+            let p = &bytes[payload_start..payload_end];
+            audio_format = u16::from_le_bytes([p[0], p[1]]);
+            channels = u16::from_le_bytes([p[2], p[3]]);
+            sample_rate = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+            byte_rate = u32::from_le_bytes([p[8], p[9], p[10], p[11]]);
+            bits_per_sample = u16::from_le_bytes([p[14], p[15]]);
+        } else if chunk_id == b"data" && payload_end > payload_start {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+        }
+        let padded = chunk_size.saturating_add(chunk_size & 1);
+        let next_pos = payload_start.saturating_add(padded);
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if audio_format != 1 || !(1..=2).contains(&channels) || !(8000..=96000).contains(&sample_rate) {
+        return None;
+    }
+    if bits_per_sample != 8 && bits_per_sample != 16 {
+        return None;
+    }
+    let data = data_slice?;
+    if data.len() < 400 {
+        return None;
+    }
+
+    let mut peak = 0i32;
+    if bits_per_sample == 16 {
+        let mut i = 0;
+        while i + 1 < data.len() {
+            let s = i16::from_le_bytes([data[i], data[i + 1]]) as i32;
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            i += 2;
+        }
+    } else {
+        for &b in data {
+            let a = ((b as i32) - 128).abs() * 256;
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+
+    let eff_byte_rate = if byte_rate > 0 {
+        byte_rate as u64
+    } else {
+        (sample_rate as u64) * (channels as u64) * ((bits_per_sample as u64) / 8)
+    };
+    let duration_ms = ((data.len() as u64).saturating_mul(1000) / eff_byte_rate.max(1)).clamp(200, 30_000);
+    Some((duration_ms, data.len(), peak))
+}
+
 pub fn is_valid_wav(bytes: &[u8]) -> bool {
-    bytes.len() > 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+    parse_pcm_wav_info(bytes)
+        .map(|(_, _, peak)| peak > 120)
+        .unwrap_or(false)
+}
+
+pub fn wav_duration_ms(bytes: &[u8]) -> u64 {
+    parse_pcm_wav_info(bytes).map(|(ms, _, _)| ms).unwrap_or(800)
 }
 
 pub fn encode_base64(input: &[u8]) -> String {

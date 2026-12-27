@@ -95,6 +95,11 @@
         "category": "Word Memory"
       },
       {
+        "command": "wordMemory.stopSpeech",
+        "title": "停止单词或例句发音播放",
+        "category": "Word Memory"
+      },
+      {
         "command": "wordMemory.getSpeechEngineInfo",
         "title": "检测本地离线语音引擎状态",
         "category": "Word Memory"
