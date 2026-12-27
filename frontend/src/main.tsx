@@ -4,7 +4,12 @@ import { App } from './App';
 import { PetStage } from './pet/PetStage';
 import './styles.css';
 
-const isPetMode = typeof window !== 'undefined' && window.location.hash === '#pet';
+const isPetMode =
+  typeof window !== 'undefined' &&
+  (document.documentElement.classList.contains('wm-pet-mode') ||
+    window.location.hash === '#pet' ||
+    /(?:^|\/)pet\.html$/i.test(window.location.pathname));
+
 if (isPetMode && typeof document !== 'undefined') {
   document.documentElement.classList.add('obox-transparent', 'wm-pet-mode');
   document.documentElement.style.background = 'transparent';
