@@ -281,12 +281,12 @@ pub struct QuizGradeItem {
     pub correct_meaning: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 fn default_speech_engine() -> String {
     "auto".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SettingsData {
     pub daily_goal: i64,
     pub daily_new_words: i64,
