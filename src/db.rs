@@ -283,6 +283,10 @@ pub struct QuizGradeItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+fn default_speech_engine() -> String {
+    "auto".to_string()
+}
+
 pub struct SettingsData {
     pub daily_goal: i64,
     pub daily_new_words: i64,
@@ -290,6 +294,8 @@ pub struct SettingsData {
     pub weekend_rest: bool,
     pub wordlist_filter: String,
     pub error_review_probability: i64,
+    #[serde(default = "default_speech_engine")]
+    pub speech_engine: String,
 }
 
 pub fn parse_reminder_times_str(raw: &str) -> Vec<String> {
@@ -652,6 +658,11 @@ impl WordMemoryStore {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(25)
             .clamp(0, 60);
+        let speech_engine = match map.get("speech_engine").map(|s| s.as_str()) {
+            Some("os_tts") => "os_tts".to_string(),
+            Some("ipa_synth") => "ipa_synth".to_string(),
+            _ => "auto".to_string(),
+        };
 
         Ok(SettingsData {
             daily_goal,
@@ -660,6 +671,7 @@ impl WordMemoryStore {
             weekend_rest,
             wordlist_filter,
             error_review_probability,
+            speech_engine,
         })
     }
 
@@ -682,6 +694,11 @@ impl WordMemoryStore {
             "NGSL 1.2" | "TSL 1.2" => input.wordlist_filter.clone(),
             _ => "all".to_string(),
         };
+        let speech_engine = match input.speech_engine.as_str() {
+            "os_tts" => "os_tts".to_string(),
+            "ipa_synth" => "ipa_synth".to_string(),
+            _ => "auto".to_string(),
+        };
 
         let times_json =
             serde_json::to_string(&clean_times).unwrap_or_else(|_| "[]".to_string());
@@ -702,6 +719,7 @@ impl WordMemoryStore {
                 "error_review_probability",
                 input.error_review_probability.clamp(0, 60).to_string(),
             ),
+            ("speech_engine", speech_engine.clone()),
         ];
 
         for (k, v) in pairs {
@@ -715,6 +733,23 @@ impl WordMemoryStore {
         }
 
         self.get_settings()
+    }
+
+    /// Look up the authentic IPA phonetic transcription for an English word from SQLite.
+    pub fn lookup_word_phonetic(&self, word: &str) -> Option<String> {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT phonetic FROM words WHERE LOWER(word) = LOWER(?1) AND TRIM(phonetic) != '' LIMIT 1",
+                params![trimmed],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn get_dashboard(&self, today: &str) -> Result<DashboardStats, String> {

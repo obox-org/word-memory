@@ -1,11 +1,13 @@
-import type { SpeechAccent } from '../types';
+import type { SpeechAccent, SpeechEngineMode } from '../types';
 import { invokeWordCommand } from '../hooks/useOboxHost';
 
 const ACCENT_STORAGE_KEY = 'wm:speech-accent';
-const MAX_CACHE_ENTRIES = 60;
+const MAX_CACHE_ENTRIES = 80;
 
-const audioCache = new Map<string, string>();
-let activeAudio: HTMLAudioElement | null = null;
+const wavDataCache = new Map<string, string>();
+let sharedAudioCtx: AudioContext | null = null;
+let activeSource: AudioBufferSourceNode | null = null;
+let activeAudioEl: HTMLAudioElement | null = null;
 let playSeq = 0;
 
 export function getSavedAccent(): SpeechAccent {
@@ -25,143 +27,195 @@ export function setSavedAccent(accent: SpeechAccent): void {
   }
 }
 
-export function stopSpeech(): void {
-  playSeq += 1;
-  if (activeAudio) {
-    try {
-      activeAudio.pause();
-      activeAudio.currentTime = 0;
-      activeAudio.src = '';
-    } catch {
-      // ignore
+function getOrUnlockAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return null;
+  try {
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new Ctor();
     }
-    activeAudio = null;
-  }
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // ignore
+    if (sharedAudioCtx.state === 'suspended') {
+      // Called synchronously inside click/keydown handler to satisfy Chromium user-gesture policy
+      void sharedAudioCtx.resume().catch(() => {});
     }
+    return sharedAudioCtx;
+  } catch {
+    return null;
   }
 }
 
-function rememberAudio(key: string, dataUrl: string): void {
-  if (audioCache.has(key)) {
-    audioCache.delete(key);
+export function stopSpeech(): void {
+  playSeq += 1;
+  if (activeSource) {
+    try {
+      activeSource.onended = null;
+      activeSource.stop();
+      activeSource.disconnect();
+    } catch {
+      // ignore
+    }
+    activeSource = null;
   }
-  audioCache.set(key, dataUrl);
-  while (audioCache.size > MAX_CACHE_ENTRIES) {
-    const oldest = audioCache.keys().next().value;
-    if (oldest) audioCache.delete(oldest);
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.pause();
+      activeAudioEl.currentTime = 0;
+      activeAudioEl.src = '';
+    } catch {
+      // ignore
+    }
+    activeAudioEl = null;
+  }
+}
+
+function rememberWav(key: string, dataUrl: string): void {
+  if (wavDataCache.has(key)) {
+    wavDataCache.delete(key);
+  }
+  wavDataCache.set(key, dataUrl);
+  while (wavDataCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = wavDataCache.keys().next().value;
+    if (oldest) wavDataCache.delete(oldest);
     else break;
   }
 }
 
-function playDataUrl(dataUrl: string, seq: number): Promise<boolean> {
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer | null {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return null;
+  const b64 = dataUrl.slice(commaIdx + 1);
+  try {
+    const binStr = window.atob(b64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    return bytes.buffer;
+  } catch {
+    return null;
+  }
+}
+
+async function playWithWebAudio(dataUrl: string, seq: number): Promise<boolean> {
+  const ctx = getOrUnlockAudioContext();
+  if (!ctx) return false;
+  const buf = dataUrlToArrayBuffer(dataUrl);
+  if (!buf) return false;
+
+  try {
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    if (seq !== playSeq) return false;
+    const decoded = await ctx.decodeAudioData(buf.slice(0));
+    if (seq !== playSeq) return false;
+
+    return await new Promise<boolean>((resolve) => {
+      const src = ctx.createBufferSource();
+      src.buffer = decoded;
+      src.connect(ctx.destination);
+      activeSource = src;
+      src.onended = () => {
+        if (activeSource === src) {
+          activeSource = null;
+        }
+        try {
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+        resolve(true);
+      };
+      src.start(0);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function playWithHtmlAudio(dataUrl: string, seq: number): Promise<boolean> {
   return new Promise((resolve) => {
     if (seq !== playSeq) {
       resolve(false);
       return;
     }
     const audio = new Audio(dataUrl);
-    activeAudio = audio;
+    activeAudioEl = audio;
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      if (activeAudio === audio) {
-        activeAudio = null;
+      if (activeAudioEl === audio) {
+        activeAudioEl = null;
       }
       resolve(ok);
     };
     audio.onended = () => finish(true);
     audio.onerror = () => finish(false);
-    audio.onpause = () => {
-      if (!audio.ended && seq !== playSeq) finish(true);
-    };
-    const playPromise = audio.play();
-    if (playPromise && typeof playPromise.then === 'function') {
-      playPromise.catch(() => finish(false));
+    const p = audio.play();
+    if (p && typeof p.then === 'function') {
+      p.catch(() => finish(false));
     }
   });
 }
 
-function speakWithWebSpeech(text: string, accent: SpeechAccent, seq: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (seq !== playSeq || typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      resolve(false);
-      return;
-    }
-    try {
-      const synth = window.speechSynthesis;
-      synth.cancel();
-      const utter = new SpeechSynthesisUtterance(text);
-      const targetLang = accent === 'uk' ? 'en-GB' : 'en-US';
-      utter.lang = targetLang;
-      utter.rate = text.includes(' ') ? 0.94 : 0.9;
-
-      const voices = synth.getVoices();
-      const preferred =
-        voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ??
-        voices.find((v) => v.lang.toLowerCase().startsWith('en'));
-      if (preferred) {
-        utter.voice = preferred;
-      }
-
-      let settled = false;
-      const done = (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        resolve(ok);
-      };
-      utter.onend = () => done(true);
-      utter.onerror = () => done(false);
-      synth.speak(utter);
-    } catch {
-      resolve(false);
-    }
-  });
+export interface SpeakOptions {
+  phonetic?: string;
+  engineMode?: SpeechEngineMode;
 }
 
 /**
- * Play English pronunciation for a word or example sentence.
- * Strategy:
- * 1) In-memory LRU cache -> HTMLAudioElement
- * 2) Rust host proxy (`wordMemory.getSpeechAudio`, with disk cache in storage/audio_cache)
- * 3) Offline fallback via `window.speechSynthesis`
+ * Play 100% offline local speech synthesized by Rust backend (`2 + 1` strategy:
+ * Scheme 2 OS Offline TTS -> Scheme 1 Local IPA Formant Synthesizer).
  */
-export async function speakText(rawText: string, accent: SpeechAccent = getSavedAccent()): Promise<boolean> {
+export async function speakText(
+  rawText: string,
+  accent: SpeechAccent = getSavedAccent(),
+  options?: SpeakOptions,
+): Promise<boolean> {
   const cleaned = rawText.replace(/\s+/g, ' ').trim();
   if (!cleaned) return false;
 
+  // Unlock AudioContext synchronously during user gesture BEFORE async IPC round-trip
+  getOrUnlockAudioContext();
   stopSpeech();
   const seq = playSeq;
-  const cacheKey = `${accent}:${cleaned}`;
 
-  const cached = audioCache.get(cacheKey);
+  const phonetic = options?.phonetic?.trim() ?? '';
+  const engineKey = options?.engineMode ?? 'auto';
+  const cacheKey = `${engineKey}:${accent}:${phonetic}:${cleaned}`;
+
+  const cached = wavDataCache.get(cacheKey);
   if (cached) {
-    rememberAudio(cacheKey, cached);
-    const played = await playDataUrl(cached, seq);
-    if (played || seq !== playSeq) return played;
+    rememberWav(cacheKey, cached);
+    if (await playWithWebAudio(cached, seq)) return true;
+    if (seq !== playSeq) return false;
+    return playWithHtmlAudio(cached, seq);
   }
 
   try {
     const res = await invokeWordCommand<{
       ok: boolean;
       dataUrl?: string;
-    }>('wordMemory.getSpeechAudio', { text: cleaned, accent });
+    }>('wordMemory.getSpeechAudio', {
+      text: cleaned,
+      accent,
+      ...(phonetic ? { phonetic } : {}),
+    });
 
     if (seq !== playSeq) return false;
-
     if (res?.ok && typeof res.dataUrl === 'string' && res.dataUrl.startsWith('data:audio/')) {
-      rememberAudio(cacheKey, res.dataUrl);
-      const played = await playDataUrl(res.dataUrl, seq);
-      if (played || seq !== playSeq) return played;
+      rememberWav(cacheKey, res.dataUrl);
+      if (await playWithWebAudio(res.dataUrl, seq)) return true;
+      if (seq !== playSeq) return false;
+      return playWithHtmlAudio(res.dataUrl, seq);
     }
   } catch {
-    // Network or bridge error — fall back smoothly to Web Speech API
+    // ignore playback/IPC errors
   }
 
-  return speakWithWebSpeech(cleaned, accent, seq);
+  return false;
 }

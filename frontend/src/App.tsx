@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { BarChart3, BookOpen, ClipboardCheck, Library, Repeat, X } from 'lucide-react';
-import type { DashboardStats, NavTab, SpeechAccent } from './types';
+import type { DashboardStats, NavTab, SpeechAccent, SpeechEngineInfo } from './types';
 import {
   getLocalHHMM,
   getLocalToday,
@@ -19,6 +19,7 @@ export const App: React.FC = () => {
   useOboxHost();
   const [tab, setTab] = useState<NavTab>('study');
   const [dashboard, setDashboard] = useState<DashboardStats | null>(null);
+  const [speechEngineInfo, setSpeechEngineInfo] = useState<SpeechEngineInfo | null>(null);
   const [accent, setAccent] = useState<SpeechAccent>(() => getSavedAccent());
   const [progressRefreshSignal, setProgressRefreshSignal] = useState<number>(0);
   const [notice, setNotice] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
@@ -35,12 +36,20 @@ export const App: React.FC = () => {
 
   const loadDashboard = useCallback(async () => {
     try {
-      const res = await invokeWordCommand<{ ok: boolean; dashboard: DashboardStats }>(
-        'wordMemory.getDashboard',
-        { today: getLocalToday() },
-      );
+      const [res, engRes] = await Promise.all([
+        invokeWordCommand<{ ok: boolean; dashboard: DashboardStats }>(
+          'wordMemory.getDashboard',
+          { today: getLocalToday() },
+        ),
+        invokeWordCommand<{ ok: boolean; info?: SpeechEngineInfo }>(
+          'wordMemory.getSpeechEngineInfo',
+        ).catch(() => ({ ok: false, info: undefined })),
+      ]);
       if (res?.dashboard) {
         setDashboard(res.dashboard);
+      }
+      if (engRes?.info) {
+        setSpeechEngineInfo(engRes.info);
       }
     } catch (err) {
       setNotice({
@@ -88,6 +97,7 @@ export const App: React.FC = () => {
   }, []);
 
   const learnedWords = dashboard?.learnedWords ?? 0;
+  const speechEngineMode = dashboard?.settings.speechEngine ?? 'auto';
 
   return (
     <div className="wm-shell">
@@ -108,6 +118,14 @@ export const App: React.FC = () => {
               <span>
                 待复习 <strong>{dashboard.dueReviews}</strong>
               </span>
+              {speechEngineInfo && (
+                <span title={speechEngineInfo.statusText}>
+                  语音{' '}
+                  <strong>
+                    {speechEngineInfo.effectiveEngine === 'os_tts' ? '系统离线' : '本地音标'}
+                  </strong>
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -194,6 +212,7 @@ export const App: React.FC = () => {
             isActive={tab === 'review'}
             learnedWords={learnedWords}
             accent={accent}
+            speechEngineMode={speechEngineMode}
             onAccentChange={handleAccentChange}
             onDashboardUpdate={handleDashboardUpdate}
             onError={showError}
@@ -205,6 +224,7 @@ export const App: React.FC = () => {
           <QuizView
             learnedWords={learnedWords}
             accent={accent}
+            speechEngineMode={speechEngineMode}
             onAccentChange={handleAccentChange}
             onDashboardUpdate={handleDashboardUpdate}
             onError={showError}
@@ -216,6 +236,7 @@ export const App: React.FC = () => {
           <ProgressView
             isActive={tab === 'progress'}
             accent={accent}
+            speechEngineMode={speechEngineMode}
             refreshSignal={progressRefreshSignal}
             onError={showError}
           />
@@ -226,6 +247,7 @@ export const App: React.FC = () => {
             isActive={tab === 'lexicon'}
             totalWords={dashboard?.totalWords ?? 0}
             accent={accent}
+            speechEngineMode={speechEngineMode}
             onSuccess={showSuccess}
             onError={showError}
             onRefreshDashboard={() => void loadDashboard()}

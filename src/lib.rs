@@ -1,16 +1,14 @@
 mod db;
 mod fsrs;
+mod tts;
 
 use db::{
     local_hhmm_str, local_today_str, local_weekday_num, parse_reminder_times_str, QuizAnswerInput,
     SettingsData, WordMemoryStore,
 };
-use obox_ext_sdk::{
-    obox_export_extension, ExtensionContext, NetFetchOptions, OboxApi, ShowNotificationOptions,
-};
+use obox_ext_sdk::{obox_export_extension, ExtensionContext, OboxApi, ShowNotificationOptions};
 use serde_json::{json, Value};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const EXT_ID: &str = "word-memory.chenzhi";
@@ -35,58 +33,6 @@ fn value_as_i64(val: &Value) -> Option<i64> {
     val.as_i64()
         .or_else(|| val.as_f64().map(|f| f.round() as i64))
         .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-fn url_encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for b in input.bytes() {
-        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-        if is_unreserved {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push_str("%20");
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn prune_audio_cache(cache_dir: &Path, max_files: usize) {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return;
-    };
-    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("b64") {
-                return None;
-            }
-            let modified = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            Some((p, modified))
-        })
-        .collect();
-    if files.len() <= max_files {
-        return;
-    }
-    files.sort_by_key(|(_, t)| *t);
-    let remove_count = files.len().saturating_sub(max_files);
-    for (path, _) in files.into_iter().take(remove_count) {
-        let _ = fs::remove_file(path);
-    }
 }
 
 /// Sync extension settings configured in obox Settings > Extensions > Word Memory into SQLite.
@@ -154,8 +100,31 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
         }
     }
 
+    if let Some(v) = obox.workspace.get_configuration("wordMemory.speechEngine") {
+        if let Some(raw) = v.as_str() {
+            let next = tts::normalize_engine_mode(raw);
+            if next != cur.speech_engine {
+                cur.speech_engine = next;
+                changed = true;
+            }
+        }
+    }
+
     if changed {
         let _ = store.update_settings(&cur);
+    }
+
+    // Keep the read-only speech engine status in obox Settings synchronized with auto-detection
+    let engine_info = tts::build_engine_info(&cur.speech_engine);
+    let current_status = obox
+        .workspace
+        .get_configuration("wordMemory.speechEngineStatus")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    if current_status != engine_info.status_text {
+        let _ = obox
+            .workspace
+            .update_configuration("wordMemory.speechEngineStatus", json!(engine_info.status_text));
     }
 }
 
@@ -390,83 +359,64 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
             }),
     );
 
-    // 12. wordMemory.getSpeechAudio (Proxied pronunciation MP3 + local storage disk cache)
+    // 12. wordMemory.getSpeechAudio (100% Offline 2+1 Local Speech Engine: OS TTS + IPA Formant Synth)
+    let st = Arc::clone(&shared);
     let api_audio = obox.clone();
     let cache_dir_audio = audio_cache_dir.clone();
     ctx.subscriptions.push(
         obox.commands
             .register_command("wordMemory.getSpeechAudio", move |args| {
                 let p = args.first().cloned().unwrap_or_else(|| json!({}));
-                let raw_text = str_arg(&p, "text")
-                    .ok_or_else(|| "Missing text".to_string())?;
-                let cleaned: String = raw_text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(400)
-                    .collect();
-                if cleaned.is_empty() {
-                    return Ok(json!({ "ok": false, "error": "Empty text" }));
-                }
+                let raw_text = str_arg(&p, "text").ok_or_else(|| "Missing text".to_string())?;
+                let phonetic = str_arg(&p, "phonetic");
                 let accent = match str_arg(&p, "accent") {
                     Some("uk") | Some("gb") => "uk",
                     _ => "us",
                 };
-                let voice_type = if accent == "uk" { "1" } else { "2" };
-                let cache_key = format!("{accent}_{:016x}.b64", fnv1a_64(cleaned.as_bytes()));
-                let cache_path = cache_dir_audio.join(&cache_key);
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_audio, &guard);
+                let settings = guard.get_settings()?;
+                let mode = str_arg(&p, "mode")
+                    .map(tts::normalize_engine_mode)
+                    .unwrap_or(settings.speech_engine);
 
-                if let Ok(cached_b64) = fs::read_to_string(&cache_path) {
-                    let trimmed = cached_b64.trim();
-                    if trimmed.len() > 200 {
-                        return Ok(json!({
+                match tts::synthesize_local_speech(
+                    raw_text,
+                    phonetic,
+                    accent,
+                    &mode,
+                    &cache_dir_audio,
+                    |w| guard.lookup_word_phonetic(w),
+                ) {
+                    Ok(audio) => {
+                        let b64 = tts::encode_base64(&audio.wav_bytes);
+                        let probe = tts::detect_os_tts();
+                        Ok(json!({
                             "ok": true,
-                            "dataUrl": format!("data:audio/mpeg;base64,{trimmed}"),
-                            "cached": true
-                        }));
-                    }
-                }
-
-                let encoded = url_encode_component(&cleaned);
-                let url = format!(
-                    "https://dict.youdao.com/dictvoice?audio={encoded}&type={voice_type}"
-                );
-                let opts = NetFetchOptions {
-                    method: Some("GET".to_string()),
-                    timeout_ms: Some(7000),
-                    response_type: Some("base64".to_string()),
-                    max_redirects: Some(3),
-                    ..Default::default()
-                };
-                match api_audio.net.fetch(&url, Some(&opts)) {
-                    Ok(resp) => {
-                        let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                        let status = resp.get("status").and_then(Value::as_i64).unwrap_or(0);
-                        let body = resp
-                            .get("body")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if ok && (200..300).contains(&status) && body.len() > 200 {
-                            if fs::create_dir_all(&cache_dir_audio).is_ok() {
-                                let _ = fs::write(&cache_path, body);
-                                prune_audio_cache(&cache_dir_audio, 400);
-                            }
-                            Ok(json!({
-                                "ok": true,
-                                "dataUrl": format!("data:audio/mpeg;base64,{body}"),
-                                "cached": false
-                            }))
-                        } else {
-                            Ok(json!({
-                                "ok": false,
-                                "error": format!("Audio fetch returned status {status}")
-                            }))
-                        }
+                            "dataUrl": format!("data:audio/wav;base64,{b64}"),
+                            "engine": audio.engine,
+                            "engineLabel": audio.engine_label,
+                            "fallbackUsed": audio.fallback_used,
+                            "cached": audio.cached,
+                            "osTtsAvailable": probe.available
+                        }))
                     }
                     Err(err) => Ok(json!({ "ok": false, "error": err })),
                 }
+            }),
+    );
+
+    // 12b. wordMemory.getSpeechEngineInfo (Auto-detection status for Scheme 2 + active engine)
+    let st = Arc::clone(&shared);
+    let api_eng = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.getSpeechEngineInfo", move |_args| {
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_eng, &guard);
+                let settings = guard.get_settings()?;
+                let info = tts::build_engine_info(&settings.speech_engine);
+                Ok(json!({ "ok": true, "info": info }))
             }),
     );
 
@@ -781,6 +731,25 @@ test,tɛst
         let header_line = REQUIRED_CSV_HEADERS.join(",");
         assert_eq!(REQUIRED_CSV_HEADERS.len(), 36);
         assert!(header_line.contains("词表"));
+
+        // 8. Local offline IPA speech synthesizer produces valid RIFF PCM16 WAV for words & sentences
+        let word_wav = super::tts::synthesize_ipa_wav("apple", Some("ˈæp.əl"), "us", |w| {
+            store.lookup_word_phonetic(w)
+        });
+        assert!(super::tts::is_valid_wav(&word_wav));
+        assert!(word_wav.len() > 4000);
+        let sent_wav = super::tts::synthesize_ipa_wav(
+            "She keeps a parrot as a pet.",
+            None,
+            "uk",
+            |w| store.lookup_word_phonetic(w),
+        );
+        assert!(super::tts::is_valid_wav(&sent_wav));
+        assert!(sent_wav.len() > 10000);
+        let b64 = super::tts::encode_base64(&word_wav[..44]);
+        assert!(b64.starts_with("UklGR")); // "RIFF" in base64
+        let eng_info = super::tts::build_engine_info("auto");
+        assert!(!eng_info.status_text.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

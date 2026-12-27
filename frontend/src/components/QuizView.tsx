@@ -15,6 +15,7 @@ import type {
   QuizMode,
   QuizQuestion,
   SpeechAccent,
+  SpeechEngineMode,
 } from '../types';
 import { getLocalToday, invokeWordCommand } from '../hooks/useOboxHost';
 import { speakText, stopSpeech } from '../utils/speech';
@@ -22,6 +23,7 @@ import { speakText, stopSpeech } from '../utils/speech';
 interface QuizViewProps {
   learnedWords: number;
   accent: SpeechAccent;
+  speechEngineMode: SpeechEngineMode;
   onAccentChange: (accent: SpeechAccent) => void;
   onDashboardUpdate: (stats: DashboardStats) => void;
   onError: (msg: string) => void;
@@ -31,6 +33,7 @@ interface QuizViewProps {
 export const QuizView: React.FC<QuizViewProps> = ({
   learnedWords,
   accent,
+  speechEngineMode,
   onAccentChange,
   onDashboardUpdate,
   onError,
@@ -51,16 +54,16 @@ export const QuizView: React.FC<QuizViewProps> = ({
   } | null>(null);
 
   const playAudio = useCallback(
-    async (key: string, text: string) => {
+    async (key: string, text: string, phonetic?: string) => {
       if (!text.trim()) return;
       setSpeakingKey(key);
       try {
-        await speakText(text, accent);
+        await speakText(text, accent, { phonetic, engineMode: speechEngineMode });
       } finally {
         setSpeakingKey((prev) => (prev === key ? null : prev));
       }
     },
-    [accent],
+    [accent, speechEngineMode],
   );
 
   const startQuiz = useCallback(async () => {
@@ -356,7 +359,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
               className={`wm-speak-btn ${
                 speakingKey === `q-${currentQuestion.wordId}` ? 'is-speaking' : ''
               }`}
-              onClick={() => void playAudio(`q-${currentQuestion.wordId}`, currentQuestion.word)}
+              onClick={() => void playAudio(`q-${currentQuestion.wordId}`, currentQuestion.word, currentQuestion.phonetic)}
               title="播放单词发音"
               aria-label={`播放 ${currentQuestion.word} 发音`}
             >

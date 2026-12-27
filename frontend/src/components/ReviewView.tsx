@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, BookOpen, Repeat, Volume2 } from 'lucide-react';
-import type { DashboardStats, NavTab, RevealMode, SpeechAccent, WordCard } from '../types';
+import type { DashboardStats, NavTab, RevealMode, SpeechAccent, SpeechEngineMode, WordCard } from '../types';
 import { getLocalToday, invokeWordCommand } from '../hooks/useOboxHost';
 import { speakText, stopSpeech } from '../utils/speech';
 
@@ -8,6 +8,7 @@ interface ReviewViewProps {
   isActive: boolean;
   learnedWords: number;
   accent: SpeechAccent;
+  speechEngineMode: SpeechEngineMode;
   onAccentChange: (accent: SpeechAccent) => void;
   onDashboardUpdate: (stats: DashboardStats) => void;
   onError: (msg: string) => void;
@@ -18,6 +19,7 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
   isActive,
   learnedWords,
   accent,
+  speechEngineMode,
   onAccentChange,
   onDashboardUpdate,
   onError,
@@ -44,16 +46,16 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
   const currentCard = cursor >= 0 && cursor < history.length ? history[cursor] : null;
 
   const playAudio = useCallback(
-    async (key: string, text: string) => {
+    async (key: string, text: string, phonetic?: string) => {
       if (!text.trim()) return;
       setSpeakingKey(key);
       try {
-        await speakText(text, accent);
+        await speakText(text, accent, { phonetic, engineMode: speechEngineMode });
       } finally {
         setSpeakingKey((prev) => (prev === key ? null : prev));
       }
     },
-    [accent],
+    [accent, speechEngineMode],
   );
 
   const fetchNextRandom = useCallback(
@@ -168,7 +170,7 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
       }
       if (e.key === 'v' || e.key === 'V') {
         e.preventDefault();
-        void playAudio(`word-${currentCard.id}`, currentCard.word);
+        void playAudio(`word-${currentCard.id}`, currentCard.word, currentCard.phonetic);
         return;
       }
       if (
@@ -279,7 +281,7 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
             <button
               type="button"
               className={`wm-speak-btn ${speakingKey === `word-${currentCard.id}` ? 'is-speaking' : ''}`}
-              onClick={() => void playAudio(`word-${currentCard.id}`, currentCard.word)}
+              onClick={() => void playAudio(`word-${currentCard.id}`, currentCard.word, currentCard.phonetic)}
               title="播放单词发音 (快捷键 V)"
               aria-label={`播放 ${currentCard.word} 发音`}
             >

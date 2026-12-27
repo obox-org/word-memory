@@ -51,17 +51,18 @@ export const StudyView: React.FC<StudyViewProps> = ({
   const [spotSelectedId, setSpotSelectedId] = useState<string | null>(null);
   const [spotSubmitted, setSpotSubmitted] = useState<boolean>(false);
 
+  const speechEngineMode = dashboard?.settings.speechEngine ?? 'auto';
   const playAudio = useCallback(
-    async (key: string, text: string) => {
+    async (key: string, text: string, phonetic?: string) => {
       if (!text.trim()) return;
       setSpeakingKey(key);
       try {
-        await speakText(text, accent);
+        await speakText(text, accent, { phonetic, engineMode: speechEngineMode });
       } finally {
         setSpeakingKey((prev) => (prev === key ? null : prev));
       }
     },
-    [accent],
+    [accent, speechEngineMode],
   );
 
   const resetCardVisibility = useCallback(() => {
@@ -293,7 +294,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
 
       if ((e.key === 'v' || e.key === 'V') && currentVisibleCard) {
         e.preventDefault();
-        void playAudio(`word-${currentVisibleCard.id}`, currentVisibleCard.word);
+        void playAudio(`word-${currentVisibleCard.id}`, currentVisibleCard.word, currentVisibleCard.phonetic);
         return;
       }
 
@@ -444,7 +445,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
             <button
               type="button"
               className={`wm-speak-btn ${speakingKey === `word-${card.id}` ? 'is-speaking' : ''}`}
-              onClick={() => void playAudio(`word-${card.id}`, card.word)}
+              onClick={() => void playAudio(`word-${card.id}`, card.word, card.phonetic)}
               title="播放单词发音 (快捷键 V)"
               aria-label={`播放 ${card.word} 发音`}
             >
@@ -610,7 +611,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
             <button
               type="button"
               className={`wm-speak-btn ${speakingKey === `word-${activeCard.id}` ? 'is-speaking' : ''}`}
-              onClick={() => void playAudio(`word-${activeCard.id}`, activeCard.word)}
+              onClick={() => void playAudio(`word-${activeCard.id}`, activeCard.word, activeCard.phonetic)}
               title="播放单词发音 (快捷键 V)"
               aria-label={`播放 ${activeCard.word} 发音`}
             >

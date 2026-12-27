@@ -4,6 +4,7 @@ import type {
   CsvImportResult,
   ErrorLogItem,
   SpeechAccent,
+  SpeechEngineMode,
   WordSearchItem,
 } from '../types';
 import { invokeWordCommand } from '../hooks/useOboxHost';
@@ -13,6 +14,7 @@ interface LexiconViewProps {
   isActive: boolean;
   totalWords: number;
   accent: SpeechAccent;
+  speechEngineMode: SpeechEngineMode;
   onSuccess: (msg: string) => void;
   onError: (msg: string) => void;
   onRefreshDashboard: () => void;
@@ -44,6 +46,7 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
   isActive,
   totalWords,
   accent,
+  speechEngineMode,
   onSuccess,
   onError,
   onRefreshDashboard,
@@ -64,16 +67,16 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const playAudio = useCallback(
-    async (key: string, text: string) => {
+    async (key: string, text: string, phonetic?: string) => {
       if (!text.trim()) return;
       setSpeakingKey(key);
       try {
-        await speakText(text, accent);
+        await speakText(text, accent, { phonetic, engineMode: speechEngineMode });
       } finally {
         setSpeakingKey((prev) => (prev === key ? null : prev));
       }
     },
-    [accent],
+    [accent, speechEngineMode],
   );
 
   const loadErrors = useCallback(async () => {
@@ -325,7 +328,7 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
                         className={`wm-speak-btn wm-speak-btn-sm ${
                           speakingKey === `err-${item.id}` ? 'is-speaking' : ''
                         }`}
-                        onClick={() => void playAudio(`err-${item.id}`, item.word)}
+                        onClick={() => void playAudio(`err-${item.id}`, item.word, item.phonetic)}
                         title="播放单词发音"
                         aria-label={`播放 ${item.word} 发音`}
                       >
@@ -380,7 +383,7 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
                       className={`wm-speak-btn wm-speak-btn-sm ${
                         speakingKey === `word-${item.id}` ? 'is-speaking' : ''
                       }`}
-                      onClick={() => void playAudio(`word-${item.id}`, item.word)}
+                      onClick={() => void playAudio(`word-${item.id}`, item.word, item.phonetic)}
                       title="播放单词发音"
                       aria-label={`播放 ${item.word} 发音`}
                     >

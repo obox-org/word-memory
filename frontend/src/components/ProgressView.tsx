@@ -5,6 +5,7 @@ import type {
   ProgressPeriod,
   ProgressStats,
   SpeechAccent,
+  SpeechEngineMode,
 } from '../types';
 import { getLocalToday, invokeWordCommand } from '../hooks/useOboxHost';
 import { speakText } from '../utils/speech';
@@ -12,6 +13,7 @@ import { speakText } from '../utils/speech';
 interface ProgressViewProps {
   isActive: boolean;
   accent: SpeechAccent;
+  speechEngineMode: SpeechEngineMode;
   refreshSignal: number;
   onError: (msg: string) => void;
 }
@@ -25,6 +27,7 @@ const PERIOD_META: Record<ProgressPeriod, { label: string; hint: string }> = {
 export const ProgressView: React.FC<ProgressViewProps> = ({
   isActive,
   accent,
+  speechEngineMode,
   refreshSignal,
   onError,
 }) => {
@@ -61,10 +64,10 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
     }
   }, [isActive, loadProgress, period, refreshSignal]);
 
-  const handleSpeakWord = async (wordId: number, word: string) => {
+  const handleSpeakWord = async (wordId: number, word: string, phonetic?: string) => {
     setSpeakingWordId(wordId);
     try {
-      await speakText(word, accent);
+      await speakText(word, accent, { phonetic, engineMode: speechEngineMode });
     } finally {
       setSpeakingWordId((prev) => (prev === wordId ? null : prev));
     }
@@ -426,7 +429,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
                       className={`wm-speak-btn wm-speak-btn-sm ${
                         speakingWordId === item.wordId ? 'is-speaking' : ''
                       }`}
-                      onClick={() => void handleSpeakWord(item.wordId, item.word)}
+                      onClick={() => void handleSpeakWord(item.wordId, item.word, item.phonetic)}
                       title="播放单词发音"
                       aria-label={`播放 ${item.word} 发音`}
                     >

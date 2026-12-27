@@ -3,6 +3,7 @@ export type NavTab = 'study' | 'review' | 'quiz' | 'progress' | 'lexicon';
 export type RevealMode = 'hidden' | 'pos' | 'full';
 export type QuizMode = 'mixed' | 'single' | 'multiple';
 export type SpeechAccent = 'us' | 'uk';
+export type SpeechEngineMode = 'auto' | 'os_tts' | 'ipa_synth';
 export type ProgressPeriod = 'day' | 'week' | 'month';
 
 export interface PosDefinition {
@@ -63,6 +64,7 @@ export interface SettingsData {
   weekendRest: boolean;
   wordlistFilter: string;
   errorReviewProbability: number;
+  speechEngine?: SpeechEngineMode;
 }
 
 export interface DashboardStats {
@@ -190,4 +192,15 @@ export interface ProgressStats {
   unresolvedErrors: number;
   buckets: ProgressBucket[];
   recentErrors: ProgressErrorWord[];
+}
+
+export interface SpeechEngineInfo {
+  configuredMode: SpeechEngineMode;
+  effectiveEngine: 'os_tts' | 'ipa_synth';
+  effectiveLabel: string;
+  osTtsAvailable: boolean;
+  osTtsBackend: string;
+  osTtsLabel: string;
+  osTtsVoices: string[];
+  statusText: string;
 }

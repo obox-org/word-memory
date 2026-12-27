@@ -93,6 +93,11 @@
         "command": "wordMemory.getSpeechAudio",
         "title": "获取单词或例句发音音频",
         "category": "Word Memory"
+      },
+      {
+        "command": "wordMemory.getSpeechEngineInfo",
+        "title": "检测本地离线语音引擎状态",
+        "category": "Word Memory"
       }
     ],
     "settings": [
@@ -167,6 +172,37 @@
         "description": "开启后，周六与周日自动跳过每日学习提醒",
         "type": "boolean",
         "defaultValue": true
+      },
+      {
+        "key": "wordMemory.speechEngine",
+        "section": "extensions",
+        "title": "发音引擎（本地离线 2+1）",
+        "description": "选择单词与例句的本地离线发音方式；默认自动检测本机是否存在方案2（系统离线语音），不可用时无缝回退至方案1（本地 IPA 音标合成）",
+        "type": "select",
+        "defaultValue": "auto",
+        "options": [
+          {
+            "value": "auto",
+            "label": "自动检测（优先方案2：系统离线语音，无方案2时自动回退方案1：本地音标合成）"
+          },
+          {
+            "value": "os_tts",
+            "label": "方案2：系统自带离线语音（Windows SAPI / Linux espeak-ng，失败时兜底方案1）"
+          },
+          {
+            "value": "ipa_synth",
+            "label": "方案1：纯本地 IPA 音标合成（离线共振峰合成，零系统依赖）"
+          }
+        ]
+      },
+      {
+        "key": "wordMemory.speechEngineStatus",
+        "section": "extensions",
+        "title": "语音引擎自动检测状态",
+        "description": "自动检测当前设备是否存在可用的方案2（系统离线语音）以及当前实际生效的发音引擎",
+        "type": "string",
+        "readOnly": true,
+        "defaultValue": "打开「单词记忆」扩展后将自动检测本机系统离线语音状态..."
       }
     ],
     "apps": [
