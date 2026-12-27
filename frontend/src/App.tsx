@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BookOpen, ClipboardCheck, Library, X } from 'lucide-react';
+import { BookOpen, ClipboardCheck, Library, Sparkles, X } from 'lucide-react';
 import type { DashboardStats, NavTab } from './types';
 import {
   getLocalHHMM,
@@ -88,6 +88,19 @@ export const App: React.FC = () => {
               <span>
                 待复习 <strong>{dashboard.dueReviews}</strong>
               </span>
+              {dashboard.pet && (
+                <button
+                  type="button"
+                  className="wm-pet-top-btn"
+                  title={`${dashboard.pet.name} · ${dashboard.pet.title}（成长值 ${dashboard.pet.exp}${dashboard.pet.level < dashboard.pet.maxLevel ? `/${dashboard.pet.nextLevelExp}` : ' 满级'}，点击唤出桌面宠物）`}
+                  onClick={() => void invokeWordCommand('wordMemory.showPetWindow').catch(() => {})}
+                >
+                  <Sparkles size={12} />
+                  <span>
+                    {dashboard.pet.name} Lv.{dashboard.pet.level}
+                  </span>
+                </button>
+              )}
             </div>
           )}
         </div>

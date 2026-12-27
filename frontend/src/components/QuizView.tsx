@@ -1,6 +1,6 @@
 import React, { useCallback, useState } from 'react';
-import { Check, CheckCircle2, Play, RotateCcw, XCircle } from 'lucide-react';
-import type { DashboardStats, QuizGradeItem, QuizMode, QuizQuestion } from '../types';
+import { Check, CheckCircle2, Play, RotateCcw, Sparkles, XCircle } from 'lucide-react';
+import type { DashboardStats, PetRewardResult, QuizGradeItem, QuizMode, QuizQuestion } from '../types';
 import { getLocalToday, invokeWordCommand } from '../hooks/useOboxHost';
 
 interface QuizViewProps {
@@ -19,6 +19,7 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
     correctCount: number;
     totalCount: number;
     results: QuizGradeItem[];
+    petReward?: PetRewardResult;
   } | null>(null);
 
   const startQuiz = useCallback(async () => {
@@ -84,6 +85,7 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
         totalCount: number;
         results: QuizGradeItem[];
         dashboard?: DashboardStats;
+        petReward?: PetRewardResult;
       }>('wordMemory.submitQuiz', {
         today: getLocalToday(),
         answers: payloadAnswers,
@@ -96,6 +98,7 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
         correctCount: res.correctCount,
         totalCount: res.totalCount,
         results: res.results ?? [],
+        petReward: res.petReward,
       });
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -126,6 +129,17 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
               <div className="wm-section-desc">正确率 {accuracy}%</div>
             </div>
           </div>
+
+          {gradeReport.petReward && (
+            <div className="wm-pet-reward-line">
+              <Sparkles size={14} />
+              <span>
+                {gradeReport.petReward.leveledUp
+                  ? `小咲升到 Lv.${gradeReport.petReward.newLevel}（${gradeReport.petReward.state.title}）！解锁新动作与对话`
+                  : `小咲获得 +${gradeReport.petReward.expDelta} 成长值（当前 Lv.${gradeReport.petReward.newLevel} · ${gradeReport.petReward.state.exp}/${gradeReport.petReward.state.nextLevelExp}）`}
+              </span>
+            </div>
+          )}
 
           <div className="wm-table-list">
             {gradeReport.results.map((item, idx) => (

@@ -82,6 +82,7 @@ export interface DashboardStats {
   unresolvedErrors: number;
   streakDays: number;
   settings: SettingsData;
+  pet?: PetStateData;
   dbPath: string;
 }
 
@@ -142,4 +143,57 @@ export interface CsvImportResult {
   updated: number;
   totalProcessed: number;
   totalWords: number;
+}
+
+
+export interface PetActionMeta {
+  id: string;
+  label: string;
+  unlockLevel: number;
+  unlocked: boolean;
+}
+
+export interface PetStateData {
+  name: string;
+  title: string;
+  level: number;
+  maxLevel: number;
+  exp: number;
+  currentLevelExp: number;
+  nextLevelExp: number;
+  progressPercent: number;
+  mood: number;
+  interactions: number;
+  walkEnabled: boolean;
+  posX: number | null;
+  posY: number | null;
+  unlockedActions: string[];
+  actions: PetActionMeta[];
+  unlockedDialogueCount: number;
+}
+
+export interface PetEventItem {
+  id: number;
+  eventType: string;
+  message: string;
+  action: string;
+  expDelta: number;
+  newLevel: number;
+  createdAt: number;
+}
+
+export interface PetRewardResult {
+  expDelta: number;
+  leveledUp: boolean;
+  oldLevel: number;
+  newLevel: number;
+  message: string;
+  action: string;
+  state: PetStateData;
+}
+
+export interface PetInteractResult {
+  action: string;
+  message: string;
+  state: PetStateData;
 }

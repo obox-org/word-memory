@@ -1,4 +1,5 @@
 use crate::fsrs::{preview_all_ratings, retrievability, schedule, FsrsState, RatingPreview};
+use crate::pet::{self, PetEventItem, PetInteractResult, PetRewardResult, PetStateData};
 use chrono::{Datelike, Local, NaiveTime, Timelike};
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -170,6 +171,32 @@ CREATE TABLE IF NOT EXISTS reminder_history (
     sent_at INTEGER NOT NULL,
     PRIMARY KEY (remind_date, remind_time)
 );
+
+CREATE TABLE IF NOT EXISTS pet_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    name TEXT NOT NULL DEFAULT '小咲',
+    exp INTEGER NOT NULL DEFAULT 0,
+    level INTEGER NOT NULL DEFAULT 1,
+    mood INTEGER NOT NULL DEFAULT 85,
+    interactions INTEGER NOT NULL DEFAULT 0,
+    walk_enabled INTEGER NOT NULL DEFAULT 1,
+    pos_x INTEGER,
+    pos_y INTEGER,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS pet_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    action TEXT NOT NULL,
+    exp_delta INTEGER NOT NULL DEFAULT 0,
+    new_level INTEGER NOT NULL DEFAULT 1,
+    consumed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pet_events_consumed ON pet_events(consumed, id);
 "#;
 
 pub fn now_sec() -> i64 {
@@ -332,6 +359,7 @@ pub struct DashboardStats {
     pub unresolved_errors: i64,
     pub streak_days: i64,
     pub settings: SettingsData,
+    pub pet: PetStateData,
     pub db_path: String,
 }
 
@@ -738,6 +766,7 @@ impl WordMemoryStore {
             unresolved_errors,
             streak_days,
             settings,
+            pet: self.get_pet_state()?,
             db_path: self.db_path.to_string_lossy().into_owned(),
         })
     }
@@ -1596,7 +1625,7 @@ impl WordMemoryStore {
         chosen_meaning: &str,
         correct_meaning: &str,
         today: &str,
-    ) -> Result<(), String> {
+    ) -> Result<PetRewardResult, String> {
         let rating = if correct { 3 } else { 1 };
         self.apply_fsrs_record(
             word_id,
@@ -1606,7 +1635,15 @@ impl WordMemoryStore {
             chosen_meaning,
             correct_meaning,
             today,
-        )
+        )?;
+        let exp_delta = if correct { 15 } else { 6 };
+        let mood_delta = if correct { 4 } else { 1 };
+        let msg = if correct {
+            format!("抽查答对啦！好厉害，小咲获得 +{exp_delta} 成长值♪")
+        } else {
+            format!("差一点点！已记进错题本，小咲也获得 +{exp_delta} 成长值，下次一定行！")
+        };
+        self.award_pet_exp(exp_delta, mood_delta, correct, Some(msg))
     }
 
     /// Generate a 10-word test supporting single-choice, multi-choice, or mixed mode.
@@ -1820,7 +1857,7 @@ impl WordMemoryStore {
         &self,
         answers: &[QuizAnswerInput],
         today: &str,
-    ) -> Result<(usize, usize, Vec<QuizGradeItem>), String> {
+    ) -> Result<(usize, usize, Vec<QuizGradeItem>, PetRewardResult), String> {
         let mut results: Vec<QuizGradeItem> = Vec::new();
         let mut correct_count = 0usize;
 
@@ -1857,7 +1894,19 @@ impl WordMemoryStore {
             });
         }
 
-        Ok((correct_count, answers.len(), results))
+        let total = answers.len();
+        let exp_delta = (correct_count as i64) * 6 + 15;
+        let mood_delta = if total > 0 && correct_count * 10 >= total * 8 { 8 } else { 4 };
+        let is_great = total > 0 && correct_count * 10 >= total * 7;
+        let msg = if total > 0 && correct_count == total {
+            format!("哇——测试满分 {correct_count}/{total}！前辈太强啦，小咲获得 +{exp_delta} 成长值✨")
+        } else if is_great {
+            format!("测试完成 {correct_count}/{total}！表现超棒，小咲获得 +{exp_delta} 成长值♪")
+        } else {
+            format!("测试完成 {correct_count}/{total}，小咲获得 +{exp_delta} 成长值，一起复习错题吧！")
+        };
+        let reward = self.award_pet_exp(exp_delta, mood_delta, is_great, Some(msg))?;
+        Ok((correct_count, total, results, reward))
     }
 
     pub fn list_errors(&self, include_resolved: bool, limit: i64) -> Result<Vec<ErrorLogItem>, String> {
@@ -2260,4 +2309,240 @@ impl WordMemoryStore {
 
         Ok((due_times, false, today_done, settings.daily_goal))
     }
+
+    // -------------------------------------------------------------------------
+    // Desktop Pet (Live2D Companion) Persistence & Growth Engine
+    // -------------------------------------------------------------------------
+
+    fn ensure_pet_row(&self) -> Result<(), String> {
+        let now = now_sec();
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO pet_state (id, name, exp, level, mood, interactions, walk_enabled, updated_at)
+                 VALUES (1, '小咲', 0, 1, 85, 0, 1, ?1)",
+                params![now],
+            )
+            .map_err(|e| format!("Failed to initialize pet_state: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_pet_state(&self) -> Result<PetStateData, String> {
+        self.ensure_pet_row()?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT name, exp, mood, interactions, walk_enabled, pos_x, pos_y
+                 FROM pet_state WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("Failed to load pet_state: {e}"))?;
+        Ok(pet::build_pet_state(
+            row.0, row.1, row.2, row.3, row.4, row.5, row.6,
+        ))
+    }
+
+    pub fn enqueue_pet_event(
+        &self,
+        event_type: &str,
+        message: &str,
+        action: &str,
+        exp_delta: i64,
+        new_level: i64,
+    ) -> Result<i64, String> {
+        let now = now_sec();
+        self.conn
+            .execute(
+                "INSERT INTO pet_events (event_type, message, action, exp_delta, new_level, consumed, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                params![event_type, message, action, exp_delta, new_level, now],
+            )
+            .map_err(|e| format!("Failed to insert pet event: {e}"))?;
+        let id = self.conn.last_insert_rowid();
+        let _ = self.conn.execute(
+            "DELETE FROM pet_events WHERE consumed = 1 AND id NOT IN (SELECT id FROM pet_events ORDER BY id DESC LIMIT 40)",
+            [],
+        );
+        Ok(id)
+    }
+
+    pub fn poll_pet_events(&self) -> Result<Vec<PetEventItem>, String> {
+        let items: Vec<PetEventItem> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, event_type, message, action, exp_delta, new_level, created_at
+                     FROM pet_events
+                     WHERE consumed = 0
+                     ORDER BY id ASC
+                     LIMIT 10",
+                )
+                .map_err(|e| format!("Failed to query pet events: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(PetEventItem {
+                        id: r.get(0)?,
+                        event_type: r.get(1)?,
+                        message: r.get(2)?,
+                        action: r.get(3)?,
+                        exp_delta: r.get(4)?,
+                        new_level: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                })
+                .map_err(|e| format!("Failed to map pet events: {e}"))?;
+            let mut list = Vec::new();
+            for row in rows {
+                if let Ok(item) = row {
+                    list.push(item);
+                }
+            }
+            list
+        };
+
+        if let Some(last) = items.last() {
+            let _ = self.conn.execute(
+                "UPDATE pet_events SET consumed = 1 WHERE consumed = 0 AND id <= ?1",
+                params![last.id],
+            );
+        }
+
+        Ok(items)
+    }
+
+    pub fn award_pet_exp(
+        &self,
+        exp_delta: i64,
+        mood_delta: i64,
+        is_great: bool,
+        custom_message: Option<String>,
+    ) -> Result<PetRewardResult, String> {
+        let before = self.get_pet_state()?;
+        let new_exp = (before.exp + exp_delta.max(0)).max(0);
+        let new_level = pet::level_for_exp(new_exp);
+        let new_mood = (before.mood + mood_delta).clamp(20, 100);
+        let leveled_up = new_level > before.level;
+        let now = now_sec();
+
+        self.conn
+            .execute(
+                "UPDATE pet_state SET exp = ?1, level = ?2, mood = ?3, updated_at = ?4 WHERE id = 1",
+                params![new_exp, new_level, new_mood, now],
+            )
+            .map_err(|e| format!("Failed to update pet exp: {e}"))?;
+
+        let action = if leveled_up {
+            match new_level {
+                2 => "nod",
+                3 => "jump",
+                4 => "study",
+                5 => "shy",
+                6 => "cheer",
+                7 => "sleepy",
+                8 => "spin",
+                9 => "starry",
+                10 => "concert",
+                _ => "wave",
+            }
+        } else {
+            pet::reward_action_for_level(new_level, is_great)
+        };
+
+        let message = if leveled_up {
+            let unlocked_name = pet::unlocked_action_name_for_level(new_level);
+            let title = pet::level_title(new_level);
+            format!(
+                "升级啦！小咲升到 Lv.{new_level}（{title}）！解锁新动作 {unlocked_name} 和更多对话啦✨"
+            )
+        } else {
+            custom_message.unwrap_or_else(|| format!("获得 +{exp_delta} 成长值！继续加油哦♪"))
+        };
+
+        let event_type = if leveled_up { "level_up" } else { "exp" };
+        let _ = self.enqueue_pet_event(event_type, &message, action, exp_delta, new_level);
+
+        let after = self.get_pet_state()?;
+        Ok(PetRewardResult {
+            exp_delta,
+            leveled_up,
+            old_level: before.level,
+            new_level,
+            message,
+            action: action.to_string(),
+            state: after,
+        })
+    }
+
+    pub fn pet_interact(
+        &self,
+        kind: &str,
+        requested_action: Option<&str>,
+    ) -> Result<PetInteractResult, String> {
+        let cur = self.get_pet_state()?;
+        let now = now_sec();
+        let next_interactions = cur.interactions + 1;
+        let next_mood = (cur.mood + 2).clamp(20, 100);
+
+        self.conn
+            .execute(
+                "UPDATE pet_state SET interactions = ?1, mood = ?2, updated_at = ?3 WHERE id = 1",
+                params![next_interactions, next_mood, now],
+            )
+            .map_err(|e| format!("Failed to record pet interaction: {e}"))?;
+
+        let seed = (now as u64).wrapping_add(next_interactions as u64 * 17);
+        let (default_action, mut message) = pet::pick_interaction(cur.level, seed, kind);
+
+        let chosen_action = if let Some(req) = requested_action {
+            let trimmed = req.trim();
+            if cur.unlocked_actions.iter().any(|a| a == trimmed) {
+                if let Some(meta) = cur.actions.iter().find(|a| a.id == trimmed) {
+                    message = format!("看我的{}～♪", meta.label);
+                }
+                trimmed.to_string()
+            } else {
+                default_action.to_string()
+            }
+        } else {
+            default_action.to_string()
+        };
+
+        let updated = self.get_pet_state()?;
+        Ok(PetInteractResult {
+            action: chosen_action,
+            message,
+            state: updated,
+        })
+    }
+
+    pub fn set_pet_config(
+        &self,
+        walk_enabled: Option<bool>,
+        pos_x: Option<i64>,
+        pos_y: Option<i64>,
+    ) -> Result<PetStateData, String> {
+        let cur = self.get_pet_state()?;
+        let next_walk = walk_enabled.unwrap_or(cur.walk_enabled);
+        let next_x = pos_x.or(cur.pos_x);
+        let next_y = pos_y.or(cur.pos_y);
+        let now = now_sec();
+        self.conn
+            .execute(
+                "UPDATE pet_state SET walk_enabled = ?1, pos_x = ?2, pos_y = ?3, updated_at = ?4 WHERE id = 1",
+                params![if next_walk { 1 } else { 0 }, next_x, next_y, now],
+            )
+            .map_err(|e| format!("Failed to update pet config: {e}"))?;
+        self.get_pet_state()
+    }
 }
+

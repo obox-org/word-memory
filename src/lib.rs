@@ -1,18 +1,18 @@
 mod db;
 mod fsrs;
+mod pet;
 
 use db::{
     local_hhmm_str, local_today_str, local_weekday_num, parse_reminder_times_str, QuizAnswerInput,
     SettingsData, WordMemoryStore,
 };
 use obox_ext_sdk::{
-    obox_export_extension, ExtensionContext, OboxApi, ShowNotificationOptions,
+    obox_export_extension, ExtensionContext, OboxApi, OpenNewWindowOptions,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const EXT_ID: &str = "word-memory.chenzhi";
 
 fn lock_store(
     shared: &Arc<Mutex<WordMemoryStore>>,
@@ -118,6 +118,37 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
     if changed {
         let _ = store.update_settings(&cur);
     }
+
+    if let Some(v) = obox.workspace.get_configuration("wordMemory.petWalkEnabled") {
+        if let Some(b) = v.as_bool() {
+            if let Ok(pet_state) = store.get_pet_state() {
+                if pet_state.walk_enabled != b {
+                    let _ = store.set_pet_config(Some(b), None, None);
+                }
+            }
+        }
+    }
+}
+
+fn open_pet_window(obox: &OboxApi) {
+    let opts = OpenNewWindowOptions {
+        id: Some(pet::PET_WINDOW_ID.to_string()),
+        title: "小咲 · 单词记忆宠物".to_string(),
+        target: Some("native".to_string()),
+        width: Some(216),
+        height: Some(252),
+        min_width: Some(216),
+        min_height: Some(252),
+        resizable: Some(false),
+        always_on_top: Some(true),
+        frame: Some(false),
+        transparent: Some(true),
+        has_shadow: Some(false),
+        skip_taskbar: Some(true),
+        app_id: Some(pet::PET_APP_ID.to_string()),
+        ..Default::default()
+    };
+    let _ = obox.window.open_window(&opts);
 }
 
 fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String> {
@@ -135,6 +166,9 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
     ctx.logger.info(&format!(
         "Word Memory Rust backend activated (sqlite: {db_path_str})"
     ));
+
+    // Automatically launch compact Live2D desktop pet window on extension activation
+    open_pet_window(obox);
 
     let shared = Arc::new(Mutex::new(initial_store));
 
@@ -245,9 +279,10 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                     .map(str::to_string)
                     .unwrap_or_else(local_today_str);
                 let mut guard = lock_store(&st)?;
-                guard.submit_spot_check(word_id, correct, chosen, expected, &today)?;
+                let pet_reward =
+                    guard.submit_spot_check(word_id, correct, chosen, expected, &today)?;
                 let dashboard = guard.get_dashboard(&today)?;
-                Ok(json!({ "ok": true, "dashboard": dashboard }))
+                Ok(json!({ "ok": true, "dashboard": dashboard, "petReward": pet_reward }))
             }),
     );
 
@@ -277,14 +312,16 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
             let answers: Vec<QuizAnswerInput> = serde_json::from_value(answers_val)
                 .map_err(|e| format!("Invalid quiz answers payload: {e}"))?;
             let guard = lock_store(&st)?;
-            let (correct_count, total_count, results) = guard.submit_quiz(&answers, &today)?;
+            let (correct_count, total_count, results, pet_reward) =
+                guard.submit_quiz(&answers, &today)?;
             let dashboard = guard.get_dashboard(&today)?;
             Ok(json!({
                 "ok": true,
                 "correctCount": correct_count,
                 "totalCount": total_count,
                 "results": results,
-                "dashboard": dashboard
+                "dashboard": dashboard,
+                "petReward": pet_reward
             }))
         }));
 
@@ -416,73 +453,140 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                     .map(|n| n as u32)
                     .unwrap_or_else(local_weekday_num);
 
-                let (due_times, skipped_weekend, today_done, daily_goal) = {
+                let (due_times, skipped_weekend, today_done, daily_goal, pet_level) = {
                     let guard = lock_store(&st)?;
                     sync_host_settings(&api_check, &guard);
-                    guard.claim_due_reminders(&today, &now_time, weekday)?
+                    let (times, skipped, done, goal) =
+                        guard.claim_due_reminders(&today, &now_time, weekday)?;
+                    let pet_lvl = guard.get_pet_state().map(|p| p.level).unwrap_or(1);
+                    (times, skipped, done, goal, pet_lvl)
                 };
 
                 let mut triggered = 0u32;
-                for remind_time in &due_times {
-                    let remaining = (daily_goal - today_done).max(0);
-                    let body = if remaining > 0 {
-                        format!(
-                            "今日已完成 {today_done}/{daily_goal} 词，还差 {remaining} 词即可达成目标。"
-                        )
-                    } else {
-                        format!("今日已完成 {today_done} 词，可随时抽查巩固记忆。")
-                    };
-                    let opts = ShowNotificationOptions {
-                        id: Some(format!("word-memory-remind:{today}@{remind_time}")),
-                        title: Some("单词记忆 · 学习提醒".to_string()),
-                        subtitle: Some(format!("{today} {remind_time}")),
-                        body: Some(body),
-                        tone: Some("info".to_string()),
-                        icon: Some("BookOpen".to_string()),
-                        duration_ms: Some(12_000),
-                        source: Some(EXT_ID.to_string()),
-                        ..Default::default()
-                    };
-                    let _ = api_check.window.show_notification(&opts);
-                    triggered += 1;
+                let mut messages: Vec<String> = Vec::new();
+                if !due_times.is_empty() {
+                    let guard = lock_store(&st)?;
+                    for remind_time in &due_times {
+                        let (msg, action) = pet::build_reminder_dialogue(
+                            remind_time,
+                            today_done,
+                            daily_goal,
+                            pet_level,
+                        );
+                        let _ = guard.enqueue_pet_event("reminder", &msg, action, 0, pet_level);
+                        messages.push(msg);
+                        triggered += 1;
+                    }
                 }
 
                 Ok(json!({
                     "ok": true,
                     "triggered": triggered,
                     "skippedWeekend": skipped_weekend,
-                    "times": due_times
+                    "times": due_times,
+                    "messages": messages
                 }))
             }),
     );
 
-    // 16. wordMemory.triggerTestReminder
+    // 16. wordMemory.triggerTestReminder (displays through desktop pet dialogue bubble)
     let st = Arc::clone(&shared);
     let api_test = obox.clone();
     ctx.subscriptions.push(
         obox.commands
             .register_command("wordMemory.triggerTestReminder", move |_args| {
                 let today = local_today_str();
-                let stats = {
+                let now_time = local_hhmm_str();
+                let (msg, action) = {
                     let guard = lock_store(&st)?;
                     sync_host_settings(&api_test, &guard);
-                    guard.get_dashboard(&today)?
+                    let stats = guard.get_dashboard(&today)?;
+                    let (msg, action) = pet::build_reminder_dialogue(
+                        &now_time,
+                        stats.today_total_done,
+                        stats.settings.daily_goal,
+                        stats.pet.level,
+                    );
+                    let _ = guard.enqueue_pet_event("reminder", &msg, action, 0, stats.pet.level);
+                    (msg, action)
                 };
-                let opts = ShowNotificationOptions {
-                    id: Some(format!("word-memory-test:{}", db::now_sec())),
-                    title: Some("单词记忆 · 测试提醒".to_string()),
-                    subtitle: Some(format!(
-                        "今日进度 {}/{}",
-                        stats.today_total_done, stats.settings.daily_goal
-                    )),
-                    body: Some("定时提醒工作正常，坚持每日背词巩固记忆！".to_string()),
-                    tone: Some("info".to_string()),
-                    icon: Some("BookOpen".to_string()),
-                    duration_ms: Some(8_000),
-                    source: Some(EXT_ID.to_string()),
-                    ..Default::default()
-                };
-                let _ = api_test.window.show_notification(&opts);
+                open_pet_window(&api_test);
+                Ok(json!({ "ok": true, "message": msg, "action": action }))
+            }),
+    );
+
+    // 17. wordMemory.getPetState
+    let st = Arc::clone(&shared);
+    let api_pet_get = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.getPetState", move |_args| {
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_pet_get, &guard);
+                let pet = guard.get_pet_state()?;
+                Ok(json!({ "ok": true, "pet": pet }))
+            }),
+    );
+
+    // 18. wordMemory.pollPetEvents
+    let st = Arc::clone(&shared);
+    let api_pet_poll = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.pollPetEvents", move |_args| {
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_pet_poll, &guard);
+                let events = guard.poll_pet_events()?;
+                let pet = guard.get_pet_state()?;
+                Ok(json!({ "ok": true, "events": events, "pet": pet }))
+            }),
+    );
+
+    // 19. wordMemory.petInteract
+    let st = Arc::clone(&shared);
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.petInteract", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let kind = str_arg(&p, "kind").unwrap_or("click");
+                let action = str_arg(&p, "action");
+                let guard = lock_store(&st)?;
+                let res = guard.pet_interact(kind, action)?;
+                Ok(json!({ "ok": true, "interaction": res }))
+            }),
+    );
+
+    // 20. wordMemory.setPetConfig
+    let st = Arc::clone(&shared);
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.setPetConfig", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let walk_enabled = p.get("walkEnabled").and_then(Value::as_bool);
+                let pos_x = p.get("posX").and_then(Value::as_i64);
+                let pos_y = p.get("posY").and_then(Value::as_i64);
+                let guard = lock_store(&st)?;
+                let pet = guard.set_pet_config(walk_enabled, pos_x, pos_y)?;
+                Ok(json!({ "ok": true, "pet": pet }))
+            }),
+    );
+
+    // 21. wordMemory.openStudyWindow (triggered by double-clicking pet)
+    let api_open_study = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.openStudyWindow", move |_args| {
+                let _ = api_open_study.apps.open("word-memory.app", Some("window"));
+                Ok(json!({ "ok": true }))
+            }),
+    );
+
+    // 22. wordMemory.showPetWindow (re-summon pet if closed)
+    let api_show_pet = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.showPetWindow", move |_args| {
+                open_pet_window(&api_show_pet);
                 Ok(json!({ "ok": true }))
             }),
     );
@@ -579,6 +683,27 @@ mod tests {
         assert_eq!(q_single.len(), 10);
         let q_multi = store.generate_quiz("multiple", 10).expect("multi quiz");
         assert_eq!(q_multi.len(), 10);
+
+        // 8. Pet growth system: spot-check & quiz EXP, Lv.1..10 unlocking, reminder dialogue events
+        let pet_after_spot = store.get_pet_state().expect("pet state after spot");
+        assert!(pet_after_spot.exp >= 6);
+        assert_eq!(pet_after_spot.level, 1);
+
+        let reward = store
+            .award_pet_exp(1250, 10, true, None)
+            .expect("award exp to max level");
+        assert!(reward.leveled_up);
+        assert_eq!(reward.new_level, 10);
+        assert!(reward.state.unlocked_actions.contains(&"concert".to_string()));
+        assert!(reward.state.unlocked_dialogue_count > pet_after_spot.unlocked_dialogue_count);
+
+        let (rem_msg, rem_act) = pet::build_reminder_dialogue("09:00", 5, 30, reward.new_level);
+        store
+            .enqueue_pet_event("reminder", &rem_msg, rem_act, 0, reward.new_level)
+            .expect("enqueue reminder event");
+        let events = store.poll_pet_events().expect("poll pet events");
+        assert!(events.iter().any(|e| e.event_type == "reminder"));
+        assert!(store.poll_pet_events().expect("events consumed").is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
