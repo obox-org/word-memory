@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BookOpen, ClipboardCheck, Library, Sparkles, X } from 'lucide-react';
-import type { DashboardStats, NavTab } from './types';
+import { BarChart3, BookOpen, ClipboardCheck, Library, Repeat, X } from 'lucide-react';
+import type { DashboardStats, NavTab, SpeechAccent } from './types';
 import {
   getLocalHHMM,
   getLocalToday,
@@ -8,16 +8,30 @@ import {
   invokeWordCommand,
   useOboxHost,
 } from './hooks/useOboxHost';
+import { getSavedAccent, setSavedAccent, stopSpeech } from './utils/speech';
 import { StudyView } from './components/StudyView';
+import { ReviewView } from './components/ReviewView';
 import { QuizView } from './components/QuizView';
+import { ProgressView } from './components/ProgressView';
 import { LexiconView } from './components/LexiconView';
 
 export const App: React.FC = () => {
   useOboxHost();
-
   const [tab, setTab] = useState<NavTab>('study');
   const [dashboard, setDashboard] = useState<DashboardStats | null>(null);
+  const [accent, setAccent] = useState<SpeechAccent>(() => getSavedAccent());
+  const [progressRefreshSignal, setProgressRefreshSignal] = useState<number>(0);
   const [notice, setNotice] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+
+  const handleAccentChange = useCallback((next: SpeechAccent) => {
+    setAccent(next);
+    setSavedAccent(next);
+  }, []);
+
+  const handleDashboardUpdate = useCallback((stats: DashboardStats) => {
+    setDashboard(stats);
+    setProgressRefreshSignal((n) => n + 1);
+  }, []);
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -60,6 +74,11 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, []);
 
+  const handleSelectTab = useCallback((nextTab: NavTab) => {
+    stopSpeech();
+    setTab(nextTab);
+  }, []);
+
   const showError = useCallback((msg: string) => {
     setNotice({ type: 'error', text: msg });
   }, []);
@@ -67,6 +86,8 @@ export const App: React.FC = () => {
   const showSuccess = useCallback((msg: string) => {
     setNotice({ type: 'ok', text: msg });
   }, []);
+
+  const learnedWords = dashboard?.learnedWords ?? 0;
 
   return (
     <div className="wm-shell">
@@ -76,7 +97,6 @@ export const App: React.FC = () => {
             <BookOpen size={16} />
           </span>
           <span className="wm-brand-title">单词记忆</span>
-
           {dashboard && (
             <div className="wm-topbar-metrics">
               <span>
@@ -88,19 +108,6 @@ export const App: React.FC = () => {
               <span>
                 待复习 <strong>{dashboard.dueReviews}</strong>
               </span>
-              {dashboard.pet && (
-                <button
-                  type="button"
-                  className="wm-pet-top-btn"
-                  title={`${dashboard.pet.name} · ${dashboard.pet.title}（成长值 ${dashboard.pet.exp}${dashboard.pet.level < dashboard.pet.maxLevel ? `/${dashboard.pet.nextLevelExp}` : ' 满级'}，点击唤出桌面宠物）`}
-                  onClick={() => void invokeWordCommand('wordMemory.showPetWindow').catch(() => {})}
-                >
-                  <Sparkles size={12} />
-                  <span>
-                    {dashboard.pet.name} Lv.{dashboard.pet.level}
-                  </span>
-                </button>
-              )}
             </div>
           )}
         </div>
@@ -109,23 +116,39 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`wm-nav-btn ${tab === 'study' ? 'is-active' : ''}`}
-            onClick={() => setTab('study')}
+            onClick={() => handleSelectTab('study')}
           >
             <BookOpen size={14} />
             学习
           </button>
           <button
             type="button"
+            className={`wm-nav-btn ${tab === 'review' ? 'is-active' : ''}`}
+            onClick={() => handleSelectTab('review')}
+          >
+            <Repeat size={14} />
+            复习
+          </button>
+          <button
+            type="button"
             className={`wm-nav-btn ${tab === 'quiz' ? 'is-active' : ''}`}
-            onClick={() => setTab('quiz')}
+            onClick={() => handleSelectTab('quiz')}
           >
             <ClipboardCheck size={14} />
             测试
           </button>
           <button
             type="button"
+            className={`wm-nav-btn ${tab === 'progress' ? 'is-active' : ''}`}
+            onClick={() => handleSelectTab('progress')}
+          >
+            <BarChart3 size={14} />
+            进度
+          </button>
+          <button
+            type="button"
             className={`wm-nav-btn ${tab === 'lexicon' ? 'is-active' : ''}`}
-            onClick={() => setTab('lexicon')}
+            onClick={() => handleSelectTab('lexicon')}
           >
             <Library size={14} />
             错题与词库
@@ -154,24 +177,55 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Keep StudyView & QuizView mounted so switching tabs preserves state without destroying */}
+        {/* Keep all primary views mounted so switching tabs preserves state without destroying */}
         <div className={`wm-tab-pane ${tab === 'study' ? 'is-active' : ''}`}>
           <StudyView
             isActive={tab === 'study'}
             dashboard={dashboard}
-            onDashboardUpdate={setDashboard}
+            accent={accent}
+            onAccentChange={handleAccentChange}
+            onDashboardUpdate={handleDashboardUpdate}
             onError={showError}
           />
         </div>
 
+        <div className={`wm-tab-pane ${tab === 'review' ? 'is-active' : ''}`}>
+          <ReviewView
+            isActive={tab === 'review'}
+            learnedWords={learnedWords}
+            accent={accent}
+            onAccentChange={handleAccentChange}
+            onDashboardUpdate={handleDashboardUpdate}
+            onError={showError}
+            onNavigateTab={handleSelectTab}
+          />
+        </div>
+
         <div className={`wm-tab-pane ${tab === 'quiz' ? 'is-active' : ''}`}>
-          <QuizView onDashboardUpdate={setDashboard} onError={showError} />
+          <QuizView
+            learnedWords={learnedWords}
+            accent={accent}
+            onAccentChange={handleAccentChange}
+            onDashboardUpdate={handleDashboardUpdate}
+            onError={showError}
+            onNavigateTab={handleSelectTab}
+          />
+        </div>
+
+        <div className={`wm-tab-pane ${tab === 'progress' ? 'is-active' : ''}`}>
+          <ProgressView
+            isActive={tab === 'progress'}
+            accent={accent}
+            refreshSignal={progressRefreshSignal}
+            onError={showError}
+          />
         </div>
 
         <div className={`wm-tab-pane ${tab === 'lexicon' ? 'is-active' : ''}`}>
           <LexiconView
             isActive={tab === 'lexicon'}
             totalWords={dashboard?.totalWords ?? 0}
+            accent={accent}
             onSuccess={showSuccess}
             onError={showError}
             onRefreshDashboard={() => void loadDashboard()}

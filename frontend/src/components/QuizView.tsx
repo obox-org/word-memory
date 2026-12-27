@@ -1,38 +1,86 @@
 import React, { useCallback, useState } from 'react';
-import { Check, CheckCircle2, Play, RotateCcw, Sparkles, XCircle } from 'lucide-react';
-import type { DashboardStats, PetRewardResult, QuizGradeItem, QuizMode, QuizQuestion } from '../types';
+import {
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Play,
+  RotateCcw,
+  Volume2,
+  XCircle,
+} from 'lucide-react';
+import type {
+  DashboardStats,
+  NavTab,
+  QuizGradeItem,
+  QuizMode,
+  QuizQuestion,
+  SpeechAccent,
+} from '../types';
 import { getLocalToday, invokeWordCommand } from '../hooks/useOboxHost';
+import { speakText, stopSpeech } from '../utils/speech';
 
 interface QuizViewProps {
+  learnedWords: number;
+  accent: SpeechAccent;
+  onAccentChange: (accent: SpeechAccent) => void;
   onDashboardUpdate: (stats: DashboardStats) => void;
   onError: (msg: string) => void;
+  onNavigateTab: (tab: NavTab) => void;
 }
 
-export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }) => {
+export const QuizView: React.FC<QuizViewProps> = ({
+  learnedWords,
+  accent,
+  onAccentChange,
+  onDashboardUpdate,
+  onError,
+  onNavigateTab,
+}) => {
   const [quizMode, setQuizMode] = useState<QuizMode>('mixed');
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
   const [currentIndex, setCurrentIndex] = useState<number>(0);
   const [answersMap, setAnswersMap] = useState<Record<number, string[]>>({});
   const [loading, setLoading] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [emptyNotice, setEmptyNotice] = useState<boolean>(false);
+  const [speakingKey, setSpeakingKey] = useState<string | null>(null);
   const [gradeReport, setGradeReport] = useState<{
     correctCount: number;
     totalCount: number;
     results: QuizGradeItem[];
-    petReward?: PetRewardResult;
   } | null>(null);
 
+  const playAudio = useCallback(
+    async (key: string, text: string) => {
+      if (!text.trim()) return;
+      setSpeakingKey(key);
+      try {
+        await speakText(text, accent);
+      } finally {
+        setSpeakingKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [accent],
+  );
+
   const startQuiz = useCallback(async () => {
+    stopSpeech();
     setLoading(true);
     setGradeReport(null);
     setAnswersMap({});
     setCurrentIndex(0);
+    setEmptyNotice(false);
     try {
-      const res = await invokeWordCommand<{ ok: boolean; questions: QuizQuestion[] }>(
-        'wordMemory.generateQuiz',
-        { mode: quizMode, count: 10 },
-      );
-      setQuestions(res?.questions ?? []);
+      const res = await invokeWordCommand<{
+        ok: boolean;
+        questions: QuizQuestion[];
+        learnedCount?: number;
+      }>('wordMemory.generateQuiz', { mode: quizMode, count: 10 });
+      const list = res?.questions ?? [];
+      setQuestions(list);
+      if (list.length === 0) {
+        setEmptyNotice(true);
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -59,6 +107,7 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
 
   const handleFinish = async () => {
     if (questions.length === 0 || submitting) return;
+    stopSpeech();
     setSubmitting(true);
     try {
       const payloadAnswers = questions.map((q, idx) => {
@@ -69,7 +118,6 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
         const correctTexts = q.options
           .filter((o) => q.correctIds.includes(o.id))
           .map((o) => (o.pos ? `${o.pos}. ${o.text}` : o.text));
-
         return {
           wordId: q.wordId,
           selectedIds: pickedIds,
@@ -85,7 +133,6 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
         totalCount: number;
         results: QuizGradeItem[];
         dashboard?: DashboardStats;
-        petReward?: PetRewardResult;
       }>('wordMemory.submitQuiz', {
         today: getLocalToday(),
         answers: payloadAnswers,
@@ -98,7 +145,6 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
         correctCount: res.correctCount,
         totalCount: res.totalCount,
         results: res.results ?? [],
-        petReward: res.petReward,
       });
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -130,23 +176,23 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
             </div>
           </div>
 
-          {gradeReport.petReward && (
-            <div className="wm-pet-reward-line">
-              <Sparkles size={14} />
-              <span>
-                {gradeReport.petReward.leveledUp
-                  ? `小咲升到 Lv.${gradeReport.petReward.newLevel}（${gradeReport.petReward.state.title}）！解锁新动作与对话`
-                  : `小咲获得 +${gradeReport.petReward.expDelta} 成长值（当前 Lv.${gradeReport.petReward.newLevel} · ${gradeReport.petReward.state.exp}/${gradeReport.petReward.state.nextLevelExp}）`}
-              </span>
-            </div>
-          )}
-
           <div className="wm-table-list">
             {gradeReport.results.map((item, idx) => (
               <div key={`${item.wordId}-${idx}`} className="wm-list-row">
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <div className="wm-inline-word-row">
                     <strong style={{ fontSize: 15 }}>{item.word}</strong>
+                    <button
+                      type="button"
+                      className={`wm-speak-btn wm-speak-btn-sm ${
+                        speakingKey === `res-${item.wordId}` ? 'is-speaking' : ''
+                      }`}
+                      onClick={() => void playAudio(`res-${item.wordId}`, item.word)}
+                      title="播放单词发音"
+                      aria-label={`播放 ${item.word} 发音`}
+                    >
+                      <Volume2 size={13} />
+                    </button>
                     {item.correct ? (
                       <span className="wm-status-ok">
                         <CheckCircle2 size={13} /> 正确
@@ -181,7 +227,7 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
               disabled={loading}
             >
               <RotateCcw size={14} />
-              再来 10 题
+              再来一轮测试
             </button>
           </div>
         </div>
@@ -191,49 +237,76 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
 
   // Lobby Screen (before quiz starts)
   if (!currentQuestion) {
+    const noLearnedYet = learnedWords === 0 || emptyNotice;
     return (
       <div className="wm-page-container">
         <div className="wm-panel">
-          <h2 className="wm-section-title">随机 10 词释义测试</h2>
+          <h2 className="wm-section-title">已学单词释义测试</h2>
           <p className="wm-section-desc">
-            每次随机抽取 10 个单词（优先已学与高频词），支持单选与多选释义检验，错题自动沉淀到错题本。
+            仅从已学过的单词中随机抽取最多 10 词进行单选或多选释义检验，答错的单词自动沉淀到错题本。
           </p>
 
-          <div className="wm-quiz-mode-row">
-            <div className="wm-segmented" role="radiogroup" aria-label="测试题型">
+          {noLearnedYet ? (
+            <div className="wm-empty-state" style={{ padding: '20px 0 6px' }}>
+              <div style={{ fontSize: 14.5, fontWeight: 600, color: 'var(--wb-text)' }}>
+                当前暂无已学单词可供测试
+              </div>
+              <span className="wm-section-desc">
+                请先在「学习」模式中学习一些单词后再来检验掌握情况。
+              </span>
               <button
                 type="button"
-                className={`wm-seg-btn ${quizMode === 'mixed' ? 'is-active' : ''}`}
-                onClick={() => setQuizMode('mixed')}
+                className="wm-btn-primary"
+                style={{ marginTop: 6 }}
+                onClick={() => onNavigateTab('study')}
               >
-                混合题型
-              </button>
-              <button
-                type="button"
-                className={`wm-seg-btn ${quizMode === 'single' ? 'is-active' : ''}`}
-                onClick={() => setQuizMode('single')}
-              >
-                仅单选
-              </button>
-              <button
-                type="button"
-                className={`wm-seg-btn ${quizMode === 'multiple' ? 'is-active' : ''}`}
-                onClick={() => setQuizMode('multiple')}
-              >
-                仅多选
+                <BookOpen size={14} />
+                前往学习
               </button>
             </div>
+          ) : (
+            <>
+              <div className="wm-quiz-pool-note">
+                当前可测已学词库：<strong>{learnedWords}</strong> 词（本轮最多抽取{' '}
+                <strong>{Math.min(10, learnedWords)}</strong> 题）
+              </div>
+              <div className="wm-quiz-mode-row">
+                <div className="wm-segmented" role="radiogroup" aria-label="测试题型">
+                  <button
+                    type="button"
+                    className={`wm-seg-btn ${quizMode === 'mixed' ? 'is-active' : ''}`}
+                    onClick={() => setQuizMode('mixed')}
+                  >
+                    混合题型
+                  </button>
+                  <button
+                    type="button"
+                    className={`wm-seg-btn ${quizMode === 'single' ? 'is-active' : ''}`}
+                    onClick={() => setQuizMode('single')}
+                  >
+                    仅单选
+                  </button>
+                  <button
+                    type="button"
+                    className={`wm-seg-btn ${quizMode === 'multiple' ? 'is-active' : ''}`}
+                    onClick={() => setQuizMode('multiple')}
+                  >
+                    仅多选
+                  </button>
+                </div>
 
-            <button
-              type="button"
-              className="wm-btn-primary"
-              onClick={() => void startQuiz()}
-              disabled={loading}
-            >
-              <Play size={14} />
-              {loading ? '正在出题...' : '开始 10 词测试'}
-            </button>
-          </div>
+                <button
+                  type="button"
+                  className="wm-btn-primary"
+                  onClick={() => void startQuiz()}
+                  disabled={loading}
+                >
+                  <Play size={14} />
+                  {loading ? '正在出题...' : `开始 ${Math.min(10, learnedWords)} 词测试`}
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     );
@@ -247,11 +320,25 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
     <div className="wm-study-stage">
       <div className="wm-progress-strip">
         <span>
-          第 {currentIndex + 1} / {questions.length} 题
-        </span>
-        <span className="wm-quiz-type-tag">
+          第 {currentIndex + 1} / {questions.length} 题 ·{' '}
           {isMulti ? '多选题（请选择所有正确释义）' : '单选题'}
         </span>
+        <div className="wm-accent-toggle" role="group" aria-label="发音口音">
+          <button
+            type="button"
+            className={`wm-accent-btn ${accent === 'us' ? 'is-active' : ''}`}
+            onClick={() => onAccentChange('us')}
+          >
+            美音
+          </button>
+          <button
+            type="button"
+            className={`wm-accent-btn ${accent === 'uk' ? 'is-active' : ''}`}
+            onClick={() => onAccentChange('uk')}
+          >
+            英音
+          </button>
+        </div>
       </div>
       <div className="wm-progress-bar-track">
         <div className="wm-progress-bar-fill" style={{ width: `${progressPct}%` }} />
@@ -264,6 +351,17 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
             {currentQuestion.phonetic && (
               <span className="wm-phonetic">/{currentQuestion.phonetic}/</span>
             )}
+            <button
+              type="button"
+              className={`wm-speak-btn ${
+                speakingKey === `q-${currentQuestion.wordId}` ? 'is-speaking' : ''
+              }`}
+              onClick={() => void playAudio(`q-${currentQuestion.wordId}`, currentQuestion.word)}
+              title="播放单词发音"
+              aria-label={`播放 ${currentQuestion.word} 发音`}
+            >
+              <Volume2 size={14} />
+            </button>
           </div>
           <span className="wm-rank-caption">
             {currentQuestion.wordlist} · #{currentQuestion.rank}
@@ -304,7 +402,10 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
             type="button"
             className="wm-btn-secondary"
             disabled={currentIndex === 0}
-            onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+            onClick={() => {
+              stopSpeech();
+              setCurrentIndex((i) => Math.max(0, i - 1));
+            }}
           >
             上一题
           </button>
@@ -323,7 +424,10 @@ export const QuizView: React.FC<QuizViewProps> = ({ onDashboardUpdate, onError }
               type="button"
               className="wm-btn-primary"
               disabled={selectedIds.length === 0}
-              onClick={() => setCurrentIndex((i) => Math.min(questions.length - 1, i + 1))}
+              onClick={() => {
+                stopSpeech();
+                setCurrentIndex((i) => Math.min(questions.length - 1, i + 1));
+              }}
             >
               下一题
             </button>

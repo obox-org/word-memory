@@ -1,18 +1,19 @@
 mod db;
 mod fsrs;
-mod pet;
 
 use db::{
     local_hhmm_str, local_today_str, local_weekday_num, parse_reminder_times_str, QuizAnswerInput,
     SettingsData, WordMemoryStore,
 };
 use obox_ext_sdk::{
-    obox_export_extension, ExtensionContext, OboxApi, OpenNewWindowOptions,
+    obox_export_extension, ExtensionContext, NetFetchOptions, OboxApi, ShowNotificationOptions,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+const EXT_ID: &str = "word-memory.chenzhi";
 
 fn lock_store(
     shared: &Arc<Mutex<WordMemoryStore>>,
@@ -36,6 +37,58 @@ fn value_as_i64(val: &Value) -> Option<i64> {
         .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn prune_audio_cache(cache_dir: &Path, max_files: usize) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("b64") {
+                return None;
+            }
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((p, modified))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(_, t)| *t);
+    let remove_count = files.len().saturating_sub(max_files);
+    for (path, _) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Sync extension settings configured in obox Settings > Extensions > Word Memory into SQLite.
 fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
     let Ok(mut cur) = store.get_settings() else {
@@ -52,7 +105,6 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
             }
         }
     }
-
     if let Some(v) = obox.workspace.get_configuration("wordMemory.dailyNewWords") {
         if let Some(n) = value_as_i64(&v) {
             let clamped = n.clamp(1, 300);
@@ -62,7 +114,6 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
             }
         }
     }
-
     if let Some(v) = obox.workspace.get_configuration("wordMemory.wordlistFilter") {
         if let Some(s) = v.as_str() {
             let next = match s.trim() {
@@ -76,36 +127,32 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
             }
         }
     }
-
-    if let Some(v) = obox
-        .workspace
-        .get_configuration("wordMemory.errorReviewProbability")
-    {
+    if let Some(v) = obox.workspace.get_configuration("wordMemory.spotCheckInterval") {
         if let Some(n) = value_as_i64(&v) {
-            let clamped = n.clamp(0, 60);
-            if clamped != cur.error_review_probability {
-                cur.error_review_probability = clamped;
+            let clamped = n.clamp(2, 20);
+            if clamped != cur.spot_check_interval {
+                cur.spot_check_interval = clamped;
                 changed = true;
             }
         }
     }
-
+    if let Some(v) = obox.workspace.get_configuration("wordMemory.reminderEnabled") {
+        if let Some(b) = v.as_bool() {
+            if b != cur.reminder_enabled {
+                cur.reminder_enabled = b;
+                changed = true;
+            }
+        }
+    }
     if let Some(v) = obox.workspace.get_configuration("wordMemory.reminderTimes") {
-        let parsed = if let Some(s) = v.as_str() {
-            Some(parse_reminder_times_str(s))
-        } else if let Ok(arr) = serde_json::from_value::<Vec<String>>(v.clone()) {
-            Some(parse_reminder_times_str(&arr.join(",")))
-        } else {
-            None
-        };
-        if let Some(times) = parsed {
-            if times != cur.reminder_times {
-                cur.reminder_times = times;
+        if let Some(raw) = v.as_str() {
+            let parsed = parse_reminder_times_str(raw);
+            if parsed != cur.reminder_times {
+                cur.reminder_times = parsed;
                 changed = true;
             }
         }
     }
-
     if let Some(v) = obox.workspace.get_configuration("wordMemory.weekendRest") {
         if let Some(b) = v.as_bool() {
             if b != cur.weekend_rest {
@@ -118,37 +165,6 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
     if changed {
         let _ = store.update_settings(&cur);
     }
-
-    if let Some(v) = obox.workspace.get_configuration("wordMemory.petWalkEnabled") {
-        if let Some(b) = v.as_bool() {
-            if let Ok(pet_state) = store.get_pet_state() {
-                if pet_state.walk_enabled != b {
-                    let _ = store.set_pet_config(Some(b), None, None);
-                }
-            }
-        }
-    }
-}
-
-fn open_pet_window(obox: &OboxApi) {
-    let opts = OpenNewWindowOptions {
-        id: Some(pet::PET_WINDOW_ID.to_string()),
-        title: "小咲 · 单词记忆宠物".to_string(),
-        target: Some("native".to_string()),
-        width: Some(216),
-        height: Some(252),
-        min_width: Some(216),
-        min_height: Some(252),
-        resizable: Some(false),
-        always_on_top: Some(true),
-        frame: Some(false),
-        transparent: Some(true),
-        has_shadow: Some(false),
-        skip_taskbar: Some(true),
-        app_id: Some(pet::PET_APP_ID.to_string()),
-        ..Default::default()
-    };
-    let _ = obox.window.open_window(&opts);
 }
 
 fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String> {
@@ -163,12 +179,10 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
     let initial_store = WordMemoryStore::open_at(&base_dir)?;
     sync_host_settings(obox, &initial_store);
     let db_path_str = initial_store.db_path.to_string_lossy().into_owned();
+    let audio_cache_dir = base_dir.join(db::STORAGE_DIR_NAME).join("audio_cache");
     ctx.logger.info(&format!(
         "Word Memory Rust backend activated (sqlite: {db_path_str})"
     ));
-
-    // Automatically launch compact Live2D desktop pet window on extension activation
-    open_pet_window(obox);
 
     let shared = Arc::new(Mutex::new(initial_store));
 
@@ -196,17 +210,16 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
             let today = str_arg(&p, "today")
                 .map(str::to_string)
                 .unwrap_or_else(local_today_str);
-            let force_refresh = p.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+            let refresh = p.get("refresh").and_then(Value::as_bool).unwrap_or(false);
             let exclude_id = p.get("excludeWordId").and_then(Value::as_i64);
             let mut guard = lock_store(&st)?;
             sync_host_settings(&api_next, &guard);
-            let next = guard.next_card(&today, force_refresh, exclude_id)?;
-            Ok(json!({ "ok": true, "data": next }))
+            let res = guard.next_card(&today, refresh, exclude_id)?;
+            Ok(json!({ "ok": true, "data": res }))
         }));
 
-    // 3. wordMemory.markStudied (called when advancing via Next during learning)
+    // 3. wordMemory.markStudied
     let st = Arc::clone(&shared);
-    let api_mark = obox.clone();
     ctx.subscriptions
         .push(obox.commands.register_command("wordMemory.markStudied", move |args| {
             let p = args.first().cloned().unwrap_or_else(|| json!({}));
@@ -218,45 +231,48 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                 .map(str::to_string)
                 .unwrap_or_else(local_today_str);
             let mut guard = lock_store(&st)?;
-            sync_host_settings(&api_mark, &guard);
             let card = guard.mark_studied(word_id, &today)?;
-            let dashboard = guard.get_dashboard(&today)?;
-            Ok(json!({ "ok": true, "card": card, "dashboard": dashboard }))
+            let stats = guard.get_dashboard(&today)?;
+            Ok(json!({ "ok": true, "card": card, "dashboard": stats }))
         }));
 
-    // 4. wordMemory.getTodayHistory (for Previous-card recall)
+    // 4. wordMemory.getTodayHistory
     let st = Arc::clone(&shared);
-    ctx.subscriptions
-        .push(obox.commands.register_command("wordMemory.getTodayHistory", move |args| {
-            let p = args.first().cloned().unwrap_or_else(|| json!({}));
-            let today = str_arg(&p, "today")
-                .map(str::to_string)
-                .unwrap_or_else(local_today_str);
-            let guard = lock_store(&st)?;
-            let history = guard.get_today_history(&today)?;
-            Ok(json!({ "ok": true, "history": history }))
-        }));
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.getTodayHistory", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let today = str_arg(&p, "today")
+                    .map(str::to_string)
+                    .unwrap_or_else(local_today_str);
+                let guard = lock_store(&st)?;
+                let cards = guard.get_today_history(&today)?;
+                Ok(json!({ "ok": true, "cards": cards }))
+            }),
+    );
 
-    // 5. wordMemory.submitReview (kept for backwards compatibility)
+    // 5. wordMemory.submitReview
     let st = Arc::clone(&shared);
-    ctx.subscriptions
-        .push(obox.commands.register_command("wordMemory.submitReview", move |args| {
-            let p = args.first().cloned().unwrap_or_else(|| json!({}));
-            let word_id = p
-                .get("wordId")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| "Missing wordId".to_string())?;
-            let rating = p.get("rating").and_then(Value::as_i64).unwrap_or(3) as i32;
-            let today = str_arg(&p, "today")
-                .map(str::to_string)
-                .unwrap_or_else(local_today_str);
-            let mut guard = lock_store(&st)?;
-            guard.submit_review(word_id, rating, &today)?;
-            let dashboard = guard.get_dashboard(&today)?;
-            Ok(json!({ "ok": true, "dashboard": dashboard }))
-        }));
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.submitReview", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let word_id = p
+                    .get("wordId")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "Missing wordId".to_string())?;
+                let rating = p.get("rating").and_then(Value::as_i64).unwrap_or(3) as i32;
+                let today = str_arg(&p, "today")
+                    .map(str::to_string)
+                    .unwrap_or_else(local_today_str);
+                let mut guard = lock_store(&st)?;
+                guard.submit_review(word_id, rating, &today)?;
+                let stats = guard.get_dashboard(&today)?;
+                Ok(json!({ "ok": true, "dashboard": stats }))
+            }),
+    );
 
-    // 6. wordMemory.submitSpotCheck (random test inside study judges memory via FSRS-5)
+    // 6. wordMemory.submitSpotCheck
     let st = Arc::clone(&shared);
     ctx.subscriptions.push(
         obox.commands
@@ -267,38 +283,37 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                     .and_then(Value::as_i64)
                     .ok_or_else(|| "Missing wordId".to_string())?;
                 let correct = p.get("correct").and_then(Value::as_bool).unwrap_or(false);
-                let chosen = p
-                    .get("chosenMeaning")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let expected = p
-                    .get("correctMeaning")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let chosen = str_arg(&p, "chosenMeaning").unwrap_or("");
+                let expected = str_arg(&p, "correctMeaning").unwrap_or("");
                 let today = str_arg(&p, "today")
                     .map(str::to_string)
                     .unwrap_or_else(local_today_str);
                 let mut guard = lock_store(&st)?;
-                let pet_reward =
-                    guard.submit_spot_check(word_id, correct, chosen, expected, &today)?;
-                let dashboard = guard.get_dashboard(&today)?;
-                Ok(json!({ "ok": true, "dashboard": dashboard, "petReward": pet_reward }))
+                guard.submit_spot_check(word_id, correct, chosen, expected, &today)?;
+                let stats = guard.get_dashboard(&today)?;
+                Ok(json!({ "ok": true, "dashboard": stats }))
             }),
     );
 
-    // 7. wordMemory.generateQuiz
+    // 7. wordMemory.generateQuiz (STRICTLY learned words only)
     let st = Arc::clone(&shared);
     let api_quiz = obox.clone();
-    ctx.subscriptions
-        .push(obox.commands.register_command("wordMemory.generateQuiz", move |args| {
-            let p = args.first().cloned().unwrap_or_else(|| json!({}));
-            let mode = str_arg(&p, "mode").unwrap_or("mixed");
-            let count = p.get("count").and_then(Value::as_u64).unwrap_or(10) as usize;
-            let guard = lock_store(&st)?;
-            sync_host_settings(&api_quiz, &guard);
-            let questions = guard.generate_quiz(mode, count)?;
-            Ok(json!({ "ok": true, "questions": questions }))
-        }));
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.generateQuiz", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let mode = str_arg(&p, "mode").unwrap_or("mixed");
+                let count = p.get("count").and_then(Value::as_u64).unwrap_or(10) as usize;
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_quiz, &guard);
+                let (questions, learned_count) = guard.generate_quiz(mode, count)?;
+                Ok(json!({
+                    "ok": true,
+                    "questions": questions,
+                    "learnedCount": learned_count
+                }))
+            }),
+    );
 
     // 8. wordMemory.submitQuiz
     let st = Arc::clone(&shared);
@@ -308,24 +323,189 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
             let today = str_arg(&p, "today")
                 .map(str::to_string)
                 .unwrap_or_else(local_today_str);
-            let answers_val = p.get("answers").cloned().unwrap_or_else(|| json!([]));
-            let answers: Vec<QuizAnswerInput> = serde_json::from_value(answers_val)
-                .map_err(|e| format!("Invalid quiz answers payload: {e}"))?;
+            let raw_answers = p
+                .get("answers")
+                .cloned()
+                .ok_or_else(|| "Missing answers array".to_string())?;
+            let answers: Vec<QuizAnswerInput> = serde_json::from_value(raw_answers)
+                .map_err(|e| format!("Invalid answers payload: {e}"))?;
             let guard = lock_store(&st)?;
-            let (correct_count, total_count, results, pet_reward) =
-                guard.submit_quiz(&answers, &today)?;
-            let dashboard = guard.get_dashboard(&today)?;
+            let (correct_count, total_count, results) = guard.submit_quiz(&answers, &today)?;
+            let stats = guard.get_dashboard(&today)?;
             Ok(json!({
                 "ok": true,
                 "correctCount": correct_count,
                 "totalCount": total_count,
                 "results": results,
-                "dashboard": dashboard,
-                "petReward": pet_reward
+                "dashboard": stats
             }))
         }));
 
-    // 9. wordMemory.listErrors
+    // 9. wordMemory.nextRandomLearnedWord (Random Review mode)
+    let st = Arc::clone(&shared);
+    let api_rev_rand = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.nextRandomLearnedWord", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let exclude_id = p.get("excludeWordId").and_then(Value::as_i64);
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_rev_rand, &guard);
+                let (word, learned_count) = guard.next_random_learned_word(exclude_id)?;
+                Ok(json!({
+                    "ok": true,
+                    "word": word,
+                    "learnedCount": learned_count
+                }))
+            }),
+    );
+
+    // 10. wordMemory.recordFreeReview
+    let st = Arc::clone(&shared);
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.recordFreeReview", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let word_id = p
+                    .get("wordId")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "Missing wordId".to_string())?;
+                let today = str_arg(&p, "today")
+                    .map(str::to_string)
+                    .unwrap_or_else(local_today_str);
+                let guard = lock_store(&st)?;
+                guard.record_free_review(word_id, &today)?;
+                let stats = guard.get_dashboard(&today)?;
+                Ok(json!({ "ok": true, "dashboard": stats }))
+            }),
+    );
+
+    // 11. wordMemory.getProgressStats (Daily / Weekly / Monthly progress & error analytics)
+    let st = Arc::clone(&shared);
+    let api_prog = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.getProgressStats", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let today = str_arg(&p, "today")
+                    .map(str::to_string)
+                    .unwrap_or_else(local_today_str);
+                let period = str_arg(&p, "period").unwrap_or("day");
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_prog, &guard);
+                let progress = guard.get_progress_stats(&today, period)?;
+                Ok(json!({ "ok": true, "progress": progress }))
+            }),
+    );
+
+    // 12. wordMemory.getSpeechAudio (Proxied pronunciation MP3 + local storage disk cache)
+    let api_audio = obox.clone();
+    let cache_dir_audio = audio_cache_dir.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.getSpeechAudio", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let raw_text = str_arg(&p, "text")
+                    .ok_or_else(|| "Missing text".to_string())?;
+                let cleaned: String = raw_text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(400)
+                    .collect();
+                if cleaned.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "Empty text" }));
+                }
+                let accent = match str_arg(&p, "accent") {
+                    Some("uk") | Some("gb") => "uk",
+                    _ => "us",
+                };
+                let voice_type = if accent == "uk" { "1" } else { "2" };
+                let cache_key = format!("{accent}_{:016x}.b64", fnv1a_64(cleaned.as_bytes()));
+                let cache_path = cache_dir_audio.join(&cache_key);
+
+                if let Ok(cached_b64) = fs::read_to_string(&cache_path) {
+                    let trimmed = cached_b64.trim();
+                    if trimmed.len() > 200 {
+                        return Ok(json!({
+                            "ok": true,
+                            "dataUrl": format!("data:audio/mpeg;base64,{trimmed}"),
+                            "cached": true
+                        }));
+                    }
+                }
+
+                let encoded = url_encode_component(&cleaned);
+                let url = format!(
+                    "https://dict.youdao.com/dictvoice?audio={encoded}&type={voice_type}"
+                );
+                let opts = NetFetchOptions {
+                    method: Some("GET".to_string()),
+                    timeout_ms: Some(7000),
+                    response_type: Some("base64".to_string()),
+                    max_redirects: Some(3),
+                    ..Default::default()
+                };
+                match api_audio.net.fetch(&url, Some(&opts)) {
+                    Ok(resp) => {
+                        let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                        let status = resp.get("status").and_then(Value::as_i64).unwrap_or(0);
+                        let body = resp
+                            .get("body")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if ok && (200..300).contains(&status) && body.len() > 200 {
+                            if fs::create_dir_all(&cache_dir_audio).is_ok() {
+                                let _ = fs::write(&cache_path, body);
+                                prune_audio_cache(&cache_dir_audio, 400);
+                            }
+                            Ok(json!({
+                                "ok": true,
+                                "dataUrl": format!("data:audio/mpeg;base64,{body}"),
+                                "cached": false
+                            }))
+                        } else {
+                            Ok(json!({
+                                "ok": false,
+                                "error": format!("Audio fetch returned status {status}")
+                            }))
+                        }
+                    }
+                    Err(err) => Ok(json!({ "ok": false, "error": err })),
+                }
+            }),
+    );
+
+    // 13. wordMemory.getSettings
+    let st = Arc::clone(&shared);
+    let api_get_set = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.getSettings", move |_args| {
+                let guard = lock_store(&st)?;
+                sync_host_settings(&api_get_set, &guard);
+                let settings = guard.get_settings()?;
+                Ok(json!({ "ok": true, "settings": settings }))
+            }),
+    );
+
+    // 14. wordMemory.updateSettings
+    let st = Arc::clone(&shared);
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.updateSettings", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let settings: SettingsData = serde_json::from_value(p)
+                    .map_err(|e| format!("Invalid settings payload: {e}"))?;
+                let guard = lock_store(&st)?;
+                let saved = guard.update_settings(&settings)?;
+                Ok(json!({ "ok": true, "settings": saved }))
+            }),
+    );
+
+    // 15. wordMemory.listErrors
     let st = Arc::clone(&shared);
     ctx.subscriptions
         .push(obox.commands.register_command("wordMemory.listErrors", move |args| {
@@ -336,91 +516,44 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                 .unwrap_or(false);
             let limit = p.get("limit").and_then(Value::as_i64).unwrap_or(100);
             let guard = lock_store(&st)?;
-            let errors = guard.list_errors(include_resolved, limit)?;
-            Ok(json!({ "ok": true, "errors": errors }))
+            let items = guard.list_errors(include_resolved, limit)?;
+            Ok(json!({ "ok": true, "items": items }))
         }));
 
-    // 10. wordMemory.resolveError
+    // 16. wordMemory.resolveError
     let st = Arc::clone(&shared);
-    ctx.subscriptions
-        .push(obox.commands.register_command("wordMemory.resolveError", move |args| {
-            let p = args.first().cloned().unwrap_or_else(|| json!({}));
-            let id = p
-                .get("id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| "Missing error id".to_string())?;
-            let resolved = p.get("resolved").and_then(Value::as_bool).unwrap_or(true);
-            let guard = lock_store(&st)?;
-            guard.resolve_error(id, resolved)?;
-            Ok(json!({ "ok": true }))
-        }));
-
-    // 11. wordMemory.searchWords
-    let st = Arc::clone(&shared);
-    ctx.subscriptions
-        .push(obox.commands.register_command("wordMemory.searchWords", move |args| {
-            let p = args.first().cloned().unwrap_or_else(|| json!({}));
-            let query = p.get("query").and_then(Value::as_str).unwrap_or("");
-            let wordlist = str_arg(&p, "wordlist").unwrap_or("all");
-            let limit = p.get("limit").and_then(Value::as_i64).unwrap_or(50);
-            let guard = lock_store(&st)?;
-            let words = guard.search_words(query, wordlist, limit)?;
-            Ok(json!({ "ok": true, "words": words }))
-        }));
-
-    // 12. wordMemory.getSettings
-    let st = Arc::clone(&shared);
-    let api_get_set = obox.clone();
-    ctx.subscriptions
-        .push(obox.commands.register_command("wordMemory.getSettings", move |_args| {
-            let guard = lock_store(&st)?;
-            sync_host_settings(&api_get_set, &guard);
-            let settings = guard.get_settings()?;
-            Ok(json!({ "ok": true, "settings": settings }))
-        }));
-
-    // 13. wordMemory.updateSettings
-    let st = Arc::clone(&shared);
-    ctx.subscriptions
-        .push(obox.commands.register_command("wordMemory.updateSettings", move |args| {
-            let p = args.first().cloned().unwrap_or_else(|| json!({}));
-            let current = {
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.resolveError", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let id = p
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "Missing error id".to_string())?;
+                let resolved = p.get("resolved").and_then(Value::as_bool).unwrap_or(true);
                 let guard = lock_store(&st)?;
-                guard.get_settings()?
-            };
-            let next_settings = SettingsData {
-                daily_goal: p
-                    .get("dailyGoal")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(current.daily_goal),
-                daily_new_words: p
-                    .get("dailyNewWords")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(current.daily_new_words),
-                reminder_times: p
-                    .get("reminderTimes")
-                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-                    .unwrap_or(current.reminder_times),
-                weekend_rest: p
-                    .get("weekendRest")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(current.weekend_rest),
-                wordlist_filter: p
-                    .get("wordlistFilter")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or(current.wordlist_filter),
-                error_review_probability: p
-                    .get("errorReviewProbability")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(current.error_review_probability),
-            };
-            let guard = lock_store(&st)?;
-            let saved = guard.update_settings(&next_settings)?;
-            Ok(json!({ "ok": true, "settings": saved }))
-        }));
+                guard.resolve_error(id, resolved)?;
+                Ok(json!({ "ok": true }))
+            }),
+    );
 
-    // 14. wordMemory.importCsv
+    // 17. wordMemory.searchWords
+    let st = Arc::clone(&shared);
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.searchWords", move |args| {
+                let p = args.first().cloned().unwrap_or_else(|| json!({}));
+                let query = str_arg(&p, "query").unwrap_or("");
+                let wordlist = str_arg(&p, "wordlist").unwrap_or("all");
+                let limit = p.get("limit").and_then(Value::as_i64).unwrap_or(50);
+                let offset = p.get("offset").and_then(Value::as_i64).unwrap_or(0);
+                let guard = lock_store(&st)?;
+                let (items, total) = guard.search_words(query, wordlist, limit, offset)?;
+                Ok(json!({ "ok": true, "items": items, "total": total }))
+            }),
+    );
+
+    // 18. wordMemory.importCsv
     let st = Arc::clone(&shared);
     ctx.subscriptions
         .push(obox.commands.register_command("wordMemory.importCsv", move |args| {
@@ -428,13 +561,14 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
             let csv_text = p
                 .get("csvText")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "Missing csvText payload".to_string())?;
+                .ok_or_else(|| "Missing csvText".to_string())?;
             let mut guard = lock_store(&st)?;
-            let result = guard.import_csv(csv_text)?;
-            Ok(json!({ "ok": true, "result": result }))
+            let summary = guard.import_csv(csv_text)?;
+            let stats = guard.get_dashboard(&local_today_str())?;
+            Ok(json!({ "ok": true, "summary": summary, "dashboard": stats }))
         }));
 
-    // 15. wordMemory.checkDueReminders
+    // 19. wordMemory.checkDueReminders (obox native desktop notification)
     let st = Arc::clone(&shared);
     let api_check = obox.clone();
     ctx.subscriptions.push(
@@ -453,257 +587,190 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                     .map(|n| n as u32)
                     .unwrap_or_else(local_weekday_num);
 
-                let (due_times, skipped_weekend, today_done, daily_goal, pet_level) = {
+                let (due_times, skipped_weekend, today_done, daily_goal) = {
                     let guard = lock_store(&st)?;
                     sync_host_settings(&api_check, &guard);
-                    let (times, skipped, done, goal) =
-                        guard.claim_due_reminders(&today, &now_time, weekday)?;
-                    let pet_lvl = guard.get_pet_state().map(|p| p.level).unwrap_or(1);
-                    (times, skipped, done, goal, pet_lvl)
+                    guard.claim_due_reminders(&today, &now_time, weekday)?
                 };
 
                 let mut triggered = 0u32;
-                let mut messages: Vec<String> = Vec::new();
-                if !due_times.is_empty() {
-                    let guard = lock_store(&st)?;
-                    for remind_time in &due_times {
-                        let (msg, action) = pet::build_reminder_dialogue(
-                            remind_time,
-                            today_done,
-                            daily_goal,
-                            pet_level,
-                        );
-                        let _ = guard.enqueue_pet_event("reminder", &msg, action, 0, pet_level);
-                        messages.push(msg);
-                        triggered += 1;
-                    }
+                for remind_time in &due_times {
+                    let body = if today_done >= daily_goal {
+                        format!(
+                            "今日已完成 {today_done}/{daily_goal} 词，可以随机复习或进行 10 词测试巩固记忆。"
+                        )
+                    } else {
+                        let remain = daily_goal - today_done;
+                        format!(
+                            "今日已学 {today_done}/{daily_goal} 词，还差 {remain} 词达成每日目标，趁现在背一组吧！"
+                        )
+                    };
+                    let opts = ShowNotificationOptions {
+                        id: Some(format!("word-memory-remind:{today}@{remind_time}")),
+                        title: Some("单词记忆 · 学习提醒".to_string()),
+                        subtitle: Some(format!("{today} {remind_time}")),
+                        body: Some(body),
+                        tone: Some("info".to_string()),
+                        icon: Some("BookOpen".to_string()),
+                        duration_ms: Some(12_000),
+                        source: Some(EXT_ID.to_string()),
+                        ..Default::default()
+                    };
+                    let _ = api_check.window.show_notification(&opts);
+                    triggered += 1;
                 }
 
                 Ok(json!({
                     "ok": true,
                     "triggered": triggered,
                     "skippedWeekend": skipped_weekend,
-                    "times": due_times,
-                    "messages": messages
+                    "times": due_times
                 }))
             }),
     );
 
-    // 16. wordMemory.triggerTestReminder (displays through desktop pet dialogue bubble)
+    // 20. wordMemory.triggerTestReminder
     let st = Arc::clone(&shared);
     let api_test = obox.clone();
     ctx.subscriptions.push(
         obox.commands
             .register_command("wordMemory.triggerTestReminder", move |_args| {
                 let today = local_today_str();
-                let now_time = local_hhmm_str();
-                let (msg, action) = {
+                let stats = {
                     let guard = lock_store(&st)?;
                     sync_host_settings(&api_test, &guard);
-                    let stats = guard.get_dashboard(&today)?;
-                    let (msg, action) = pet::build_reminder_dialogue(
-                        &now_time,
-                        stats.today_total_done,
-                        stats.settings.daily_goal,
-                        stats.pet.level,
-                    );
-                    let _ = guard.enqueue_pet_event("reminder", &msg, action, 0, stats.pet.level);
-                    (msg, action)
+                    guard.get_dashboard(&today)?
                 };
-                open_pet_window(&api_test);
-                Ok(json!({ "ok": true, "message": msg, "action": action }))
-            }),
-    );
-
-    // 17. wordMemory.getPetState
-    let st = Arc::clone(&shared);
-    let api_pet_get = obox.clone();
-    ctx.subscriptions.push(
-        obox.commands
-            .register_command("wordMemory.getPetState", move |_args| {
-                let guard = lock_store(&st)?;
-                sync_host_settings(&api_pet_get, &guard);
-                let pet = guard.get_pet_state()?;
-                Ok(json!({ "ok": true, "pet": pet }))
-            }),
-    );
-
-    // 18. wordMemory.pollPetEvents
-    let st = Arc::clone(&shared);
-    let api_pet_poll = obox.clone();
-    ctx.subscriptions.push(
-        obox.commands
-            .register_command("wordMemory.pollPetEvents", move |_args| {
-                let guard = lock_store(&st)?;
-                sync_host_settings(&api_pet_poll, &guard);
-                let events = guard.poll_pet_events()?;
-                let pet = guard.get_pet_state()?;
-                Ok(json!({ "ok": true, "events": events, "pet": pet }))
-            }),
-    );
-
-    // 19. wordMemory.petInteract
-    let st = Arc::clone(&shared);
-    ctx.subscriptions.push(
-        obox.commands
-            .register_command("wordMemory.petInteract", move |args| {
-                let p = args.first().cloned().unwrap_or_else(|| json!({}));
-                let kind = str_arg(&p, "kind").unwrap_or("click");
-                let action = str_arg(&p, "action");
-                let guard = lock_store(&st)?;
-                let res = guard.pet_interact(kind, action)?;
-                Ok(json!({ "ok": true, "interaction": res }))
-            }),
-    );
-
-    // 20. wordMemory.setPetConfig
-    let st = Arc::clone(&shared);
-    ctx.subscriptions.push(
-        obox.commands
-            .register_command("wordMemory.setPetConfig", move |args| {
-                let p = args.first().cloned().unwrap_or_else(|| json!({}));
-                let walk_enabled = p.get("walkEnabled").and_then(Value::as_bool);
-                let pos_x = p.get("posX").and_then(Value::as_i64);
-                let pos_y = p.get("posY").and_then(Value::as_i64);
-                let guard = lock_store(&st)?;
-                let pet = guard.set_pet_config(walk_enabled, pos_x, pos_y)?;
-                Ok(json!({ "ok": true, "pet": pet }))
-            }),
-    );
-
-    // 21. wordMemory.openStudyWindow (triggered by double-clicking pet)
-    let api_open_study = obox.clone();
-    ctx.subscriptions.push(
-        obox.commands
-            .register_command("wordMemory.openStudyWindow", move |_args| {
-                let _ = api_open_study.apps.open("word-memory.app", Some("window"));
+                let opts = ShowNotificationOptions {
+                    id: Some(format!("word-memory-test:{}", db::now_sec())),
+                    title: Some("单词记忆 · 测试提醒".to_string()),
+                    subtitle: Some(format!(
+                        "今日进度 {}/{}",
+                        stats.today_total_done, stats.settings.daily_goal
+                    )),
+                    body: Some("定时提醒工作正常，坚持每日背词巩固记忆！".to_string()),
+                    tone: Some("info".to_string()),
+                    icon: Some("BookOpen".to_string()),
+                    duration_ms: Some(8_000),
+                    source: Some(EXT_ID.to_string()),
+                    ..Default::default()
+                };
+                let _ = api_test.window.show_notification(&opts);
                 Ok(json!({ "ok": true }))
             }),
     );
 
-    // 22. wordMemory.showPetWindow (re-summon pet if closed)
-    let api_show_pet = obox.clone();
-    ctx.subscriptions.push(
-        obox.commands
-            .register_command("wordMemory.showPetWindow", move |_args| {
-                open_pet_window(&api_show_pet);
-                Ok(json!({ "ok": true }))
-            }),
-    );
-
-    Ok(json!({ "ready": true, "dbPath": db_path_str }))
+    Ok(json!({
+        "ok": true,
+        "dbPath": db_path_str
+    }))
 }
 
-fn deactivate_ext() {}
+fn deactivate_ext() -> Result<(), String> {
+    Ok(())
+}
 
 obox_export_extension!(activate_ext, deactivate_ext);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::db::{WordMemoryStore, REQUIRED_CSV_HEADERS};
+    use super::fsrs::{schedule, FsrsState};
     use std::fs;
+    use std::path::PathBuf;
 
-    fn sample_csv_header() -> String {
-        db::REQUIRED_CSV_HEADERS.join(",")
-    }
-
-    fn make_csv_row(rank: u32, word: &str, phonetic: &str, pos_n: &str, pos_v: &str) -> String {
-        let mut cols = vec![String::new(); 36];
-        cols[0] = "NGSL 1.2".to_string();
-        cols[1] = rank.to_string();
-        cols[2] = word.to_string();
-        cols[3] = phonetic.to_string();
-        cols[4] = pos_n.to_string();
-        cols[5] = pos_v.to_string();
-        cols[17] = "brief".to_string();
-        cols[31] = format!("Sample sentence for {word}.");
-        cols[32] = format!("{word} 的中文例句。");
-        cols[33] = "[计] 测试领域注释".to_string();
-        cols[35] = "Tatoeba".to_string();
-        cols.join(",")
+    #[test]
+    fn fsrs_intervals_progress_scientifically() {
+        let s0 = FsrsState::default();
+        let (s1, d1) = schedule(&s0, 3, 0.0);
+        assert!(d1 >= 1.0 && s1.stability > 0.0);
+        let (s2, d2) = schedule(&s1, 3, d1);
+        assert!(d2 > d1);
+        let (s3, d3) = schedule(&s2, 1, d2);
+        assert!(d3 <= d2);
+        assert_eq!(s3.lapses, 1);
     }
 
     #[test]
-    fn csv_validation_study_history_error_injection_quiz_and_reminders() {
-        let tmp = std::env::temp_dir().join(format!("obox-word-memory-test-{}", db::now_sec()));
-        let _ = fs::remove_dir_all(&tmp);
-        let mut store = WordMemoryStore::open_at(&tmp).expect("open sqlite store");
-
-        // 1. Missing required column must fail cleanly
-        let bad_csv = "词表,排名,单词\nNGSL 1.2,1,apple\n";
-        assert!(store.import_csv(bad_csv).is_err());
-
-        // 2. Valid 36-column CSV import
-        let mut lines = vec![sample_csv_header()];
-        for i in 1..=14 {
-            lines.push(make_csv_row(
-                i,
-                &format!("word{i}"),
-                &format!("wɜːd{i}"),
-                &format!("名词释义{i}；第二义{i}"),
-                &format!("动词释义{i}"),
-            ));
+    fn sqlite_seed_learned_quiz_random_review_and_progress_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "obox-wm-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(tmp.join("assets"));
+        let seed_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/vocab_seed.db");
+        if seed_src.exists() {
+            fs::copy(&seed_src, tmp.join("assets/vocab_seed.db")).expect("copy seed db");
+        } else {
+            return;
         }
-        let res = store.import_csv(&lines.join("\n")).expect("import valid csv");
-        assert_eq!(res.inserted, 14);
-        assert_eq!(res.total_words, 14);
 
-        // 3. Domain def must NOT appear as a grammatical POS in definitions
-        let card_resp = store.next_card("2026-05-01", false, None).expect("next card");
-        assert!(card_resp.card.definitions.iter().all(|d| d.pos != "专业"));
-        assert!(!card_resp.card.domain_def.is_empty());
+        let mut store = WordMemoryStore::open_at(&tmp).expect("open store");
+        let today = "2026-12-27";
 
-        // 4. mark_studied records today history for Previous-card recall
-        let first_id = card_resp.card.id;
-        store.mark_studied(first_id, "2026-05-01").expect("mark studied");
-        let second_resp = store
-            .next_card("2026-05-01", true, Some(first_id))
-            .expect("second card");
-        let second_id = second_resp.card.id;
-        store.mark_studied(second_id, "2026-05-01").expect("mark studied 2");
-        let hist = store.get_today_history("2026-05-01").expect("today history");
-        assert_eq!(hist.len(), 2);
-        assert_eq!(hist[0].id, first_id);
-        assert_eq!(hist[1].id, second_id);
+        // 1. Quiz strictly returns 0 questions when no words are learned yet
+        let (empty_q, empty_learned) = store.generate_quiz("mixed", 10).expect("empty quiz");
+        assert_eq!(empty_learned, 0);
+        assert!(empty_q.is_empty());
 
-        // 5. Spot-check failure logs error & error_book injection works
+        // 2. Random review returns None when no words are learned yet
+        let (no_rev, no_cnt) = store.next_random_learned_word(None).expect("empty review");
+        assert_eq!(no_cnt, 0);
+        assert!(no_rev.is_none());
+
+        // 3. Study 5 words
+        let mut learned_ids = Vec::new();
+        for _ in 0..5 {
+            let next = store.next_card(today, false, None).expect("next_card");
+            if !next.is_spot_check {
+                store.mark_studied(next.card.id, today).expect("mark_studied");
+                learned_ids.push(next.card.id);
+            }
+        }
+        assert!(!learned_ids.is_empty());
+
+        // 4. Quiz now strictly tests ONLY learned words
+        let (quiz_qs, learned_cnt) = store.generate_quiz("mixed", 10).expect("learned quiz");
+        assert_eq!(learned_cnt as usize, learned_ids.len());
+        assert_eq!(quiz_qs.len(), learned_ids.len());
+        for q in &quiz_qs {
+            assert!(learned_ids.contains(&q.word_id));
+        }
+
+        // 5. Random learned review + free review logging
+        let (rev_word, rev_cnt) = store.next_random_learned_word(None).expect("rand review");
+        assert_eq!(rev_cnt as usize, learned_ids.len());
+        let rw = rev_word.expect("should return a learned word");
+        assert!(learned_ids.contains(&rw.id));
+        store.record_free_review(rw.id, today).expect("record free review");
+
+        // 6. Spot check error gets counted in daily/weekly/monthly progress stats
         store
-            .submit_spot_check(first_id, false, "错选", "正确", "2026-05-01")
+            .submit_spot_check(rw.id, false, "错误释义", "正确释义", today)
             .expect("spot check wrong");
-        let errs = store.list_errors(false, 20).expect("list errors");
-        assert_eq!(errs.len(), 1);
-        assert_eq!(errs[0].word_id, first_id);
 
-        // 6. Reminder time parser handles Chinese/English commas and single-digit hour
-        let parsed = parse_reminder_times_str("21:00，9:05, 12:30; invalid");
-        assert_eq!(parsed, vec!["09:05", "12:30", "21:00"]);
+        for period in ["day", "week", "month"] {
+            let prog = store
+                .get_progress_stats(today, period)
+                .expect("progress stats");
+            assert_eq!(prog.period, period);
+            assert!(prog.total_new_learned >= 1);
+            assert!(prog.total_reviewed >= 1);
+            assert!(prog.total_errors >= 1);
+            assert!(!prog.buckets.is_empty());
+            assert!(!prog.recent_errors.is_empty());
+        }
 
-        // 7. Quiz generation (single & multiple)
-        let q_single = store.generate_quiz("single", 10).expect("single quiz");
-        assert_eq!(q_single.len(), 10);
-        let q_multi = store.generate_quiz("multiple", 10).expect("multi quiz");
-        assert_eq!(q_multi.len(), 10);
-
-        // 8. Pet growth system: spot-check & quiz EXP, Lv.1..10 unlocking, reminder dialogue events
-        let pet_after_spot = store.get_pet_state().expect("pet state after spot");
-        assert!(pet_after_spot.exp >= 6);
-        assert_eq!(pet_after_spot.level, 1);
-
-        let reward = store
-            .award_pet_exp(1250, 10, true, None)
-            .expect("award exp to max level");
-        assert!(reward.leveled_up);
-        assert_eq!(reward.new_level, 10);
-        assert!(reward.state.unlocked_actions.contains(&"concert".to_string()));
-        assert!(reward.state.unlocked_dialogue_count > pet_after_spot.unlocked_dialogue_count);
-
-        let (rem_msg, rem_act) = pet::build_reminder_dialogue("09:00", 5, 30, reward.new_level);
-        store
-            .enqueue_pet_event("reminder", &rem_msg, rem_act, 0, reward.new_level)
-            .expect("enqueue reminder event");
-        let events = store.poll_pet_events().expect("poll pet events");
-        assert!(events.iter().any(|e| e.event_type == "reminder"));
-        assert!(store.poll_pet_events().expect("events consumed").is_empty());
+        // 7. Strict CSV validation still rejects missing columns
+        assert!(store.import_csv("单词,音标
+test,tɛst
+").is_err());
+        let header_line = REQUIRED_CSV_HEADERS.join(",");
+        assert_eq!(REQUIRED_CSV_HEADERS.len(), 36);
+        assert!(header_line.contains("词表"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

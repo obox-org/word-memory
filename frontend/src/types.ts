@@ -1,10 +1,9 @@
 export type LocaleCode = 'zh-CN' | 'en-US';
-
-export type NavTab = 'study' | 'quiz' | 'lexicon';
-
+export type NavTab = 'study' | 'review' | 'quiz' | 'progress' | 'lexicon';
 export type RevealMode = 'hidden' | 'pos' | 'full';
-
 export type QuizMode = 'mixed' | 'single' | 'multiple';
+export type SpeechAccent = 'us' | 'uk';
+export type ProgressPeriod = 'day' | 'week' | 'month';
 
 export interface PosDefinition {
   pos: string;
@@ -82,7 +81,6 @@ export interface DashboardStats {
   unresolvedErrors: number;
   streakDays: number;
   settings: SettingsData;
-  pet?: PetStateData;
   dbPath: string;
 }
 
@@ -145,55 +143,51 @@ export interface CsvImportResult {
   totalWords: number;
 }
 
-
-export interface PetActionMeta {
-  id: string;
+export interface ProgressBucket {
+  key: string;
   label: string;
-  unlockLevel: number;
-  unlocked: boolean;
+  subLabel: string;
+  newLearned: number;
+  reviewed: number;
+  totalStudied: number;
+  errorCount: number;
+  checksTotal: number;
+  checksCorrect: number;
+  accuracyPercent: number;
+  goalMet: boolean;
 }
 
-export interface PetStateData {
-  name: string;
-  title: string;
-  level: number;
-  maxLevel: number;
-  exp: number;
-  currentLevelExp: number;
-  nextLevelExp: number;
-  progressPercent: number;
-  mood: number;
-  interactions: number;
-  walkEnabled: boolean;
-  posX: number | null;
-  posY: number | null;
-  unlockedActions: string[];
-  actions: PetActionMeta[];
-  unlockedDialogueCount: number;
+export interface ProgressErrorWord {
+  wordId: number;
+  word: string;
+  phonetic: string;
+  wordlist: string;
+  summaryMeaning: string;
+  wrongCount: number;
+  lastWrongAt: number;
+  resolved: boolean;
 }
 
-export interface PetEventItem {
-  id: number;
-  eventType: string;
-  message: string;
-  action: string;
-  expDelta: number;
-  newLevel: number;
-  createdAt: number;
-}
-
-export interface PetRewardResult {
-  expDelta: number;
-  leveledUp: boolean;
-  oldLevel: number;
-  newLevel: number;
-  message: string;
-  action: string;
-  state: PetStateData;
-}
-
-export interface PetInteractResult {
-  action: string;
-  message: string;
-  state: PetStateData;
+export interface ProgressStats {
+  period: ProgressPeriod;
+  today: string;
+  rangeStart: string;
+  rangeEnd: string;
+  dailyGoal: number;
+  totalNewLearned: number;
+  totalReviewed: number;
+  totalStudied: number;
+  totalErrors: number;
+  totalChecks: number;
+  totalCorrect: number;
+  accuracyPercent: number;
+  activeDays: number;
+  goalMetDays: number;
+  streakDays: number;
+  totalWords: number;
+  learnedWords: number;
+  masteredWords: number;
+  unresolvedErrors: number;
+  buckets: ProgressBucket[];
+  recentErrors: ProgressErrorWord[];
 }

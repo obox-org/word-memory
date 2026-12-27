@@ -5,14 +5,24 @@ import {
   CheckCircle2,
   RefreshCw,
   Sparkles,
+  Volume2,
   XCircle,
 } from 'lucide-react';
-import type { DashboardStats, NextCardData, RevealMode, WordCard } from '../types';
+import type {
+  DashboardStats,
+  NextCardData,
+  RevealMode,
+  SpeechAccent,
+  WordCard,
+} from '../types';
 import { getLocalToday, invokeWordCommand } from '../hooks/useOboxHost';
+import { speakText, stopSpeech } from '../utils/speech';
 
 interface StudyViewProps {
   isActive: boolean;
   dashboard: DashboardStats | null;
+  accent: SpeechAccent;
+  onAccentChange: (accent: SpeechAccent) => void;
   onDashboardUpdate: (stats: DashboardStats) => void;
   onError: (msg: string) => void;
 }
@@ -20,6 +30,8 @@ interface StudyViewProps {
 export const StudyView: React.FC<StudyViewProps> = ({
   isActive,
   dashboard,
+  accent,
+  onAccentChange,
   onDashboardUpdate,
   onError,
 }) => {
@@ -28,6 +40,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
   const [historyCursor, setHistoryCursor] = useState<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [speakingKey, setSpeakingKey] = useState<string | null>(null);
 
   // Per-card visibility state: ALWAYS defaults to 'hidden' on every new/refreshed/previous card
   const [revealMode, setRevealMode] = useState<RevealMode>('hidden');
@@ -38,7 +51,22 @@ export const StudyView: React.FC<StudyViewProps> = ({
   const [spotSelectedId, setSpotSelectedId] = useState<string | null>(null);
   const [spotSubmitted, setSpotSubmitted] = useState<boolean>(false);
 
+  const playAudio = useCallback(
+    async (key: string, text: string) => {
+      if (!text.trim()) return;
+      setSpeakingKey(key);
+      try {
+        await speakText(text, accent);
+      } finally {
+        setSpeakingKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [accent],
+  );
+
   const resetCardVisibility = useCallback(() => {
+    stopSpeech();
+    setSpeakingKey(null);
     setRevealMode('hidden');
     setRevealedPosSet({});
     setExamplePeeked(false);
@@ -90,17 +118,19 @@ export const StudyView: React.FC<StudyViewProps> = ({
       setLoading(true);
       try {
         const [histRes, nextRes] = await Promise.all([
-          invokeWordCommand<{ ok: boolean; history: WordCard[] }>('wordMemory.getTodayHistory', {
-            today: getLocalToday(),
-          }).catch(() => ({ ok: true, history: [] as WordCard[] })),
+          invokeWordCommand<{ ok: boolean; cards?: WordCard[]; history?: WordCard[] }>(
+            'wordMemory.getTodayHistory',
+            { today: getLocalToday() },
+          ).catch(() => ({ ok: true, cards: [] as WordCard[], history: [] as WordCard[] })),
           invokeWordCommand<{ ok: boolean; data: NextCardData }>('wordMemory.nextCard', {
             today: getLocalToday(),
             refresh: false,
           }),
         ]);
         if (!active) return;
-        if (Array.isArray(histRes?.history)) {
-          setHistoryCards(histRes.history);
+        const loadedHistory = histRes?.cards ?? histRes?.history ?? [];
+        if (Array.isArray(loadedHistory)) {
+          setHistoryCards(loadedHistory);
         }
         if (nextRes?.data) {
           setLiveData(nextRes.data);
@@ -121,6 +151,13 @@ export const StudyView: React.FC<StudyViewProps> = ({
     };
   }, [onError, resetAllCardState]);
 
+  useEffect(() => {
+    if (!isActive) {
+      stopSpeech();
+      setSpeakingKey(null);
+    }
+  }, [isActive]);
+
   const inUnfinishedSpotCheck =
     historyCursor === null && Boolean(liveData?.isSpotCheck) && !spotSubmitted;
 
@@ -135,7 +172,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
   const handlePrevious = useCallback(() => {
     if (!canGoPrevious) return;
     if (historyCursor === null) {
-      // Stepping back from live card (or after a completed spot-check) into today's studied history
       const lastIdx = historyCards.length - 1;
       if (lastIdx >= 0) {
         setHistoryCursor(lastIdx);
@@ -157,7 +193,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
         resetCardVisibility();
         return;
       }
-      // Reached end of history: return to live card (or load next if spot-check was already completed)
       if (liveData && !liveData.isSpotCheck) {
         setHistoryCursor(null);
         resetCardVisibility();
@@ -253,8 +288,16 @@ export const StudyView: React.FC<StudyViewProps> = ({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (loading || submitting) return;
 
+      const currentVisibleCard =
+        historyCursor !== null ? historyCards[historyCursor] : liveData?.card ?? null;
+
+      if ((e.key === 'v' || e.key === 'V') && currentVisibleCard) {
+        e.preventDefault();
+        void playAudio(`word-${currentVisibleCard.id}`, currentVisibleCard.word);
+        return;
+      }
+
       if (inUnfinishedSpotCheck) {
-        // Block ArrowLeft / Next during unfinished random test
         return;
       }
 
@@ -265,7 +308,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
         }
         return;
       }
-
       if (e.key === 'ArrowRight' || e.key === 'Enter') {
         e.preventDefault();
         void handleNext();
@@ -273,6 +315,10 @@ export const StudyView: React.FC<StudyViewProps> = ({
       }
 
       if (historyCursor === null && liveData?.isSpotCheck) {
+        if ((e.key === 'e' || e.key === 'E') && spotSubmitted && liveData.card.exampleEn) {
+          e.preventDefault();
+          void playAudio(`ex-${liveData.card.id}`, liveData.card.exampleEn);
+        }
         return;
       }
 
@@ -284,20 +330,32 @@ export const StudyView: React.FC<StudyViewProps> = ({
       } else if ((e.key === 'r' || e.key === 'R') && historyCursor === null && liveData) {
         e.preventDefault();
         void fetchNextCard(true, liveData.card.id);
+      } else if (
+        (e.key === 'e' || e.key === 'E') &&
+        currentVisibleCard?.exampleEn &&
+        (revealMode === 'full' || (revealMode === 'pos' && examplePeeked))
+      ) {
+        e.preventDefault();
+        void playAudio(`ex-${currentVisibleCard.id}`, currentVisibleCard.exampleEn);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     canGoPrevious,
+    examplePeeked,
     fetchNextCard,
     handleNext,
     handlePrevious,
+    historyCards,
     historyCursor,
     inUnfinishedSpotCheck,
     isActive,
     liveData,
     loading,
+    playAudio,
+    revealMode,
+    spotSubmitted,
     submitting,
   ]);
 
@@ -339,6 +397,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
   if (historyCursor === null && liveData && liveData.isSpotCheck) {
     const { card } = liveData;
     const isCorrect = spotSubmitted && spotSelectedId === liveData.correctOptionId;
+
     return (
       <div className="wm-study-stage">
         <div className="wm-progress-strip">
@@ -346,7 +405,22 @@ export const StudyView: React.FC<StudyViewProps> = ({
             今日进度 {done} / {goal} 词 · 新词 {dashboard?.todayNewLearned ?? 0} /{' '}
             {dashboard?.settings.dailyNewWords ?? 20}
           </span>
-          <span>随机抽查</span>
+          <div className="wm-accent-toggle" role="group" aria-label="发音口音">
+            <button
+              type="button"
+              className={`wm-accent-btn ${accent === 'us' ? 'is-active' : ''}`}
+              onClick={() => onAccentChange('us')}
+            >
+              美音
+            </button>
+            <button
+              type="button"
+              className={`wm-accent-btn ${accent === 'uk' ? 'is-active' : ''}`}
+              onClick={() => onAccentChange('uk')}
+            >
+              英音
+            </button>
+          </div>
         </div>
         <div className="wm-progress-bar-track">
           <div className="wm-progress-bar-fill" style={{ width: `${pct}%` }} />
@@ -367,6 +441,15 @@ export const StudyView: React.FC<StudyViewProps> = ({
           <div className="wm-word-line">
             <span className="wm-word-text">{card.word}</span>
             {card.phonetic && <span className="wm-phonetic">/{card.phonetic}/</span>}
+            <button
+              type="button"
+              className={`wm-speak-btn ${speakingKey === `word-${card.id}` ? 'is-speaking' : ''}`}
+              onClick={() => void playAudio(`word-${card.id}`, card.word)}
+              title="播放单词发音 (快捷键 V)"
+              aria-label={`播放 ${card.word} 发音`}
+            >
+              <Volume2 size={14} />
+            </button>
           </div>
 
           <div className="wm-choice-list">
@@ -380,7 +463,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
               } else if (isSelected) {
                 cls += ' is-selected';
               }
-
               return (
                 <button
                   key={opt.id}
@@ -418,7 +500,22 @@ export const StudyView: React.FC<StudyViewProps> = ({
                   </span>
                 )}
               </div>
-              {card.exampleEn && <div className="wm-example-en">{card.exampleEn}</div>}
+              {card.exampleEn && (
+                <div className="wm-example-en-row">
+                  <div className="wm-example-en">{card.exampleEn}</div>
+                  <button
+                    type="button"
+                    className={`wm-speak-btn wm-speak-btn-sm ${
+                      speakingKey === `ex-${card.id}` ? 'is-speaking' : ''
+                    }`}
+                    onClick={() => void playAudio(`ex-${card.id}`, card.exampleEn)}
+                    title="播放例句发音 (快捷键 E)"
+                    aria-label="播放例句发音"
+                  >
+                    <Volume2 size={13} />
+                  </button>
+                </div>
+              )}
               {card.exampleZh && <div className="wm-example-zh">{card.exampleZh}</div>}
             </div>
           )}
@@ -440,7 +537,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
             <ArrowLeft size={15} />
             上一个
           </button>
-
           <button
             type="button"
             className="wm-nav-step-btn is-primary"
@@ -480,26 +576,47 @@ export const StudyView: React.FC<StudyViewProps> = ({
       <div className="wm-progress-strip">
         <span>
           今日进度 {done} / {goal} 词 · 新词 {dashboard?.todayNewLearned ?? 0} /{' '}
-          {dashboard?.settings.dailyNewWords ?? 20}
+          {dashboard?.settings.dailyNewWords ?? 20} · 连续 {dashboard?.streakDays ?? 0} 天
         </span>
-        <span>
-          待复习 {dashboard?.dueReviews ?? 0} · 连续 {dashboard?.streakDays ?? 0} 天
-        </span>
+        <div className="wm-accent-toggle" role="group" aria-label="发音口音">
+          <button
+            type="button"
+            className={`wm-accent-btn ${accent === 'us' ? 'is-active' : ''}`}
+            onClick={() => onAccentChange('us')}
+          >
+            美音
+          </button>
+          <button
+            type="button"
+            className={`wm-accent-btn ${accent === 'uk' ? 'is-active' : ''}`}
+            onClick={() => onAccentChange('uk')}
+          >
+            英音
+          </button>
+        </div>
       </div>
       <div className="wm-progress-bar-track">
         <div className="wm-progress-bar-fill" style={{ width: `${pct}%` }} />
       </div>
 
       <article className="wm-card" aria-label="单词学习卡片">
-        {/* Row 1: Word + Phonetic + Rank & Refresh */}
+        {/* Row 1: Word + Phonetic + Audio + Rank & Refresh */}
         <div className="wm-card-top">
           <div className="wm-word-line">
             <span className="wm-word-text">{activeCard.word}</span>
             {activeCard.phonetic && (
               <span className="wm-phonetic">/{activeCard.phonetic}/</span>
             )}
+            <button
+              type="button"
+              className={`wm-speak-btn ${speakingKey === `word-${activeCard.id}` ? 'is-speaking' : ''}`}
+              onClick={() => void playAudio(`word-${activeCard.id}`, activeCard.word)}
+              title="播放单词发音 (快捷键 V)"
+              aria-label={`播放 ${activeCard.word} 发音`}
+            >
+              <Volume2 size={14} />
+            </button>
           </div>
-
           <div className="wm-card-meta-actions">
             <span className="wm-rank-caption">
               {activeCard.wordlist} · #{activeCard.rank}
@@ -550,7 +667,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
               全显示
             </button>
           </div>
-
           <span
             className={`wm-card-source-label ${
               !isViewingHistory && liveData?.cardSource === 'error_book' ? 'is-error-book' : ''
@@ -575,7 +691,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
                 </div>
               );
             }
-
             if (revealMode === 'pos') {
               const isRowShown = Boolean(revealedPosSet[idx]);
               return (
@@ -596,7 +711,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
                 </div>
               );
             }
-
             return (
               <div key={`${item.pos}-${idx}`} className="wm-def-row">
                 <span className="wm-pos-label">{item.pos}.</span>
@@ -606,12 +720,25 @@ export const StudyView: React.FC<StudyViewProps> = ({
           })}
         </div>
 
-        {/* Example Sentence + Translation (wraps naturally) */}
+        {/* Example Sentence + Translation + Audio (wraps naturally) */}
         <div className="wm-example-box">
           {revealMode === 'full' || (revealMode === 'pos' && examplePeeked) ? (
             <>
               {activeCard.exampleEn && (
-                <div className="wm-example-en">{activeCard.exampleEn}</div>
+                <div className="wm-example-en-row">
+                  <div className="wm-example-en">{activeCard.exampleEn}</div>
+                  <button
+                    type="button"
+                    className={`wm-speak-btn wm-speak-btn-sm ${
+                      speakingKey === `ex-${activeCard.id}` ? 'is-speaking' : ''
+                    }`}
+                    onClick={() => void playAudio(`ex-${activeCard.id}`, activeCard.exampleEn)}
+                    title="播放例句发音 (快捷键 E)"
+                    aria-label="播放例句发音"
+                  >
+                    <Volume2 size={13} />
+                  </button>
+                </div>
               )}
               {activeCard.exampleZh && (
                 <div className="wm-example-zh">{activeCard.exampleZh}</div>
@@ -649,7 +776,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
         </div>
       </article>
 
-      {/* Previous / Next Navigation Bar (no manual Again/Hard/Good/Easy buttons) */}
+      {/* Previous / Next Navigation Bar */}
       <div className="wm-nav-action-bar">
         <button
           type="button"
@@ -661,7 +788,6 @@ export const StudyView: React.FC<StudyViewProps> = ({
           <ArrowLeft size={15} />
           上一个
         </button>
-
         <button
           type="button"
           className="wm-nav-step-btn is-primary"
@@ -679,7 +805,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
       </div>
 
       <div className="wm-shortcut-hint">
-        快捷键：Space 切换显示模式 · ← 上一个 · → / Enter 下一个 · R 换一词
+        快捷键：Space 切换显示 · V 单词发音 · E 例句发音 · ← 上一个 · → / Enter 下一个 · R 换一词
       </div>
     </div>
   );

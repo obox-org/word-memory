@@ -1,11 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, RotateCcw, Search, Upload } from 'lucide-react';
-import type { CsvImportResult, ErrorLogItem, WordSearchItem } from '../types';
+import { Check, RotateCcw, Search, Upload, Volume2 } from 'lucide-react';
+import type {
+  CsvImportResult,
+  ErrorLogItem,
+  SpeechAccent,
+  WordSearchItem,
+} from '../types';
 import { invokeWordCommand } from '../hooks/useOboxHost';
+import { speakText } from '../utils/speech';
 
 interface LexiconViewProps {
   isActive: boolean;
   totalWords: number;
+  accent: SpeechAccent;
   onSuccess: (msg: string) => void;
   onError: (msg: string) => void;
   onRefreshDashboard: () => void;
@@ -36,6 +43,7 @@ const REQUIRED_COLUMNS = [
 export const LexiconView: React.FC<LexiconViewProps> = ({
   isActive,
   totalWords,
+  accent,
   onSuccess,
   onError,
   onRefreshDashboard,
@@ -52,16 +60,31 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
 
   const [importing, setImporting] = useState<boolean>(false);
   const [showColumns, setShowColumns] = useState<boolean>(false);
+  const [speakingKey, setSpeakingKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const playAudio = useCallback(
+    async (key: string, text: string) => {
+      if (!text.trim()) return;
+      setSpeakingKey(key);
+      try {
+        await speakText(text, accent);
+      } finally {
+        setSpeakingKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [accent],
+  );
 
   const loadErrors = useCallback(async () => {
     setLoadingErrors(true);
     try {
-      const res = await invokeWordCommand<{ ok: boolean; errors: ErrorLogItem[] }>(
-        'wordMemory.listErrors',
-        { includeResolved, limit: 150 },
-      );
-      setErrors(res?.errors ?? []);
+      const res = await invokeWordCommand<{
+        ok: boolean;
+        items?: ErrorLogItem[];
+        errors?: ErrorLogItem[];
+      }>('wordMemory.listErrors', { includeResolved, limit: 150 });
+      setErrors(res?.items ?? res?.errors ?? []);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -72,11 +95,12 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
   const loadWords = useCallback(async () => {
     setLoadingWords(true);
     try {
-      const res = await invokeWordCommand<{ ok: boolean; words: WordSearchItem[] }>(
-        'wordMemory.searchWords',
-        { query, wordlist, limit: 60 },
-      );
-      setWords(res?.words ?? []);
+      const res = await invokeWordCommand<{
+        ok: boolean;
+        items?: WordSearchItem[];
+        words?: WordSearchItem[];
+      }>('wordMemory.searchWords', { query, wordlist, limit: 60 });
+      setWords(res?.items ?? res?.words ?? []);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -115,17 +139,18 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-
     setImporting(true);
     try {
       const csvText = await file.text();
-      const res = await invokeWordCommand<{ ok: boolean; result: CsvImportResult }>(
-        'wordMemory.importCsv',
-        { csvText },
-      );
-      if (res?.result) {
+      const res = await invokeWordCommand<{
+        ok: boolean;
+        summary?: CsvImportResult;
+        result?: CsvImportResult;
+      }>('wordMemory.importCsv', { csvText });
+      const info = res?.summary ?? res?.result;
+      if (info) {
         onSuccess(
-          `CSV 导入完成：新增 ${res.result.inserted} 词，覆盖更新 ${res.result.updated} 词，当前词库共 ${res.result.totalWords} 词。`,
+          `CSV 导入完成：新增 ${info.inserted} 词，覆盖更新 ${info.updated} 词，当前词库共 ${info.totalWords} 词。`,
         );
         onRefreshDashboard();
         if (subTab === 'words') {
@@ -147,8 +172,8 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: 10,
             flexWrap: 'wrap',
-            gap: 12,
           }}
         >
           <div className="wm-segmented" style={{ gridTemplateColumns: 'repeat(2, auto)' }}>
@@ -280,7 +305,7 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
             <div className="wm-empty-state">
               <div>当前没有待巩固的错题记录</div>
               <span className="wm-section-desc">
-                在随机抽查或 10 词测试中答错的单词会自动记录在此处。
+                在随机抽查或已学词测试中答错的单词会自动记录在此处。
               </span>
             </div>
           ) : (
@@ -288,13 +313,24 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
               {errors.map((item) => (
                 <div key={item.id} className="wm-list-row">
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                    <div className="wm-inline-word-row">
                       <strong style={{ fontSize: 15 }}>{item.word}</strong>
                       {item.phonetic && (
                         <span className="wm-phonetic" style={{ fontSize: 12 }}>
                           /{item.phonetic}/
                         </span>
                       )}
+                      <button
+                        type="button"
+                        className={`wm-speak-btn wm-speak-btn-sm ${
+                          speakingKey === `err-${item.id}` ? 'is-speaking' : ''
+                        }`}
+                        onClick={() => void playAudio(`err-${item.id}`, item.word)}
+                        title="播放单词发音"
+                        aria-label={`播放 ${item.word} 发音`}
+                      >
+                        <Volume2 size={13} />
+                      </button>
                       <span className="wm-rank-caption">
                         {SOURCE_LABELS[item.sourceMode] ?? item.sourceMode} · {item.errorDate}
                       </span>
@@ -332,13 +368,24 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
             {words.map((item) => (
               <div key={item.id} className="wm-list-row">
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="wm-inline-word-row">
                     <strong style={{ fontSize: 15 }}>{item.word}</strong>
                     {item.phonetic && (
                       <span className="wm-phonetic" style={{ fontSize: 12 }}>
                         /{item.phonetic}/
                       </span>
                     )}
+                    <button
+                      type="button"
+                      className={`wm-speak-btn wm-speak-btn-sm ${
+                        speakingKey === `word-${item.id}` ? 'is-speaking' : ''
+                      }`}
+                      onClick={() => void playAudio(`word-${item.id}`, item.word)}
+                      title="播放单词发音"
+                      aria-label={`播放 ${item.word} 发音`}
+                    >
+                      <Volume2 size={13} />
+                    </button>
                     <span className="wm-rank-caption">
                       {item.wordlist} · #{item.rank} · {STATE_LABELS[item.state] ?? item.state}
                     </span>
@@ -354,9 +401,22 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
                     ))}
                   </div>
                   {item.exampleEn && (
-                    <div className="wm-section-desc" style={{ marginTop: 4 }}>
-                      {item.exampleEn}
-                      {item.exampleZh ? ` — ${item.exampleZh}` : ''}
+                    <div className="wm-example-en-row" style={{ marginTop: 4 }}>
+                      <div className="wm-section-desc">
+                        {item.exampleEn}
+                        {item.exampleZh ? ` — ${item.exampleZh}` : ''}
+                      </div>
+                      <button
+                        type="button"
+                        className={`wm-speak-btn wm-speak-btn-sm ${
+                          speakingKey === `lex-ex-${item.id}` ? 'is-speaking' : ''
+                        }`}
+                        onClick={() => void playAudio(`lex-ex-${item.id}`, item.exampleEn)}
+                        title="播放例句发音"
+                        aria-label="播放例句发音"
+                      >
+                        <Volume2 size={12} />
+                      </button>
                     </div>
                   )}
                 </div>

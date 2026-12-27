@@ -1,6 +1,5 @@
 use crate::fsrs::{preview_all_ratings, retrievability, schedule, FsrsState, RatingPreview};
-use crate::pet::{self, PetEventItem, PetInteractResult, PetRewardResult, PetStateData};
-use chrono::{Datelike, Local, NaiveTime, Timelike};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, Timelike};
 use rand::seq::SliceRandom;
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -172,31 +171,6 @@ CREATE TABLE IF NOT EXISTS reminder_history (
     PRIMARY KEY (remind_date, remind_time)
 );
 
-CREATE TABLE IF NOT EXISTS pet_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    name TEXT NOT NULL DEFAULT '小咲',
-    exp INTEGER NOT NULL DEFAULT 0,
-    level INTEGER NOT NULL DEFAULT 1,
-    mood INTEGER NOT NULL DEFAULT 85,
-    interactions INTEGER NOT NULL DEFAULT 0,
-    walk_enabled INTEGER NOT NULL DEFAULT 1,
-    pos_x INTEGER,
-    pos_y INTEGER,
-    updated_at INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS pet_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_type TEXT NOT NULL,
-    message TEXT NOT NULL,
-    action TEXT NOT NULL,
-    exp_delta INTEGER NOT NULL DEFAULT 0,
-    new_level INTEGER NOT NULL DEFAULT 1,
-    consumed INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_pet_events_consumed ON pet_events(consumed, id);
 "#;
 
 pub fn now_sec() -> i64 {
@@ -359,9 +333,64 @@ pub struct DashboardStats {
     pub unresolved_errors: i64,
     pub streak_days: i64,
     pub settings: SettingsData,
-    pub pet: PetStateData,
     pub db_path: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressBucket {
+    pub key: String,
+    pub label: String,
+    pub sub_label: String,
+    pub new_learned: i64,
+    pub reviewed: i64,
+    pub total_studied: i64,
+    pub error_count: i64,
+    pub checks_total: i64,
+    pub checks_correct: i64,
+    pub accuracy_percent: f64,
+    pub goal_met: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressErrorWord {
+    pub word_id: i64,
+    pub word: String,
+    pub phonetic: String,
+    pub wordlist: String,
+    pub summary_meaning: String,
+    pub wrong_count: i64,
+    pub last_wrong_at: i64,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressStats {
+    pub period: String,
+    pub today: String,
+    pub range_start: String,
+    pub range_end: String,
+    pub daily_goal: i64,
+    pub total_new_learned: i64,
+    pub total_reviewed: i64,
+    pub total_studied: i64,
+    pub total_errors: i64,
+    pub total_checks: i64,
+    pub total_correct: i64,
+    pub accuracy_percent: f64,
+    pub active_days: i64,
+    pub goal_met_days: i64,
+    pub streak_days: i64,
+    pub total_words: i64,
+    pub learned_words: i64,
+    pub mastered_words: i64,
+    pub unresolved_errors: i64,
+    pub buckets: Vec<ProgressBucket>,
+    pub recent_errors: Vec<ProgressErrorWord>,
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -766,7 +795,6 @@ impl WordMemoryStore {
             unresolved_errors,
             streak_days,
             settings,
-            pet: self.get_pet_state()?,
             db_path: self.db_path.to_string_lossy().into_owned(),
         })
     }
@@ -1625,7 +1653,7 @@ impl WordMemoryStore {
         chosen_meaning: &str,
         correct_meaning: &str,
         today: &str,
-    ) -> Result<PetRewardResult, String> {
+    ) -> Result<(), String> {
         let rating = if correct { 3 } else { 1 };
         self.apply_fsrs_record(
             word_id,
@@ -1635,94 +1663,71 @@ impl WordMemoryStore {
             chosen_meaning,
             correct_meaning,
             today,
-        )?;
-        let exp_delta = if correct { 15 } else { 6 };
-        let mood_delta = if correct { 4 } else { 1 };
-        let msg = if correct {
-            format!("抽查答对啦！好厉害，小咲获得 +{exp_delta} 成长值♪")
-        } else {
-            format!("差一点点！已记进错题本，小咲也获得 +{exp_delta} 成长值，下次一定行！")
-        };
-        self.award_pet_exp(exp_delta, mood_delta, correct, Some(msg))
+        )
     }
 
-    /// Generate a 10-word test supporting single-choice, multi-choice, or mixed mode.
-    pub fn generate_quiz(&self, mode: &str, count: usize) -> Result<Vec<QuizQuestion>, String> {
+    /// Generate a test STRICTLY from already learned words (`study_progress.reps > 0`).
+    /// Distractor options are sampled from the full dictionary so questions always have 4-5 choices.
+    pub fn generate_quiz(&self, mode: &str, count: usize) -> Result<(Vec<QuizQuestion>, i64), String> {
         let target_count = count.clamp(1, 30);
         let mut rng = rand::thread_rng();
         let settings = self.get_settings()?;
 
-        // Gather candidate word IDs (learned + error words first, then rank-weighted words)
-        let mut chosen_ids: Vec<i64> = Vec::new();
-        let mut used: HashSet<i64> = HashSet::new();
-
-        // 1. Prefer learned words (if available)
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT word_id FROM study_progress WHERE reps > 0 ORDER BY RANDOM() LIMIT 30")
-                .map_err(|e| e.to_string())?;
-            let learned: Vec<i64> = stmt
-                .query_map([], |r| r.get(0))
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .collect();
-            for id in learned {
-                if chosen_ids.len() >= target_count {
-                    break;
-                }
-                if mode == "multiple" {
-                    if let Ok(raw) = self.load_raw_word(id) {
-                        if raw.atomic_meanings().len() < 2 {
-                            continue;
-                        }
-                    }
-                }
-                if used.insert(id) {
-                    chosen_ids.push(id);
-                }
-            }
-        }
-
-        // 2. Fill remaining slots with rank-weighted random words
-        let all_candidates: Vec<(i64, i64)> = {
+        let learned_ids: Vec<i64> = {
             let sql = if settings.wordlist_filter == "all" {
-                "SELECT id, rank FROM words"
+                "SELECT sp.word_id
+                 FROM study_progress sp
+                 INNER JOIN words w ON w.id = sp.word_id
+                 WHERE sp.reps > 0
+                 ORDER BY RANDOM()"
             } else {
-                "SELECT id, rank FROM words WHERE wordlist = ?1"
+                "SELECT sp.word_id
+                 FROM study_progress sp
+                 INNER JOIN words w ON w.id = sp.word_id
+                 WHERE sp.reps > 0 AND w.wordlist = ?1
+                 ORDER BY RANDOM()"
             };
             let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
-            let out: Vec<(i64, i64)> = if settings.wordlist_filter == "all" {
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            let out: Vec<i64> = if settings.wordlist_filter == "all" {
+                stmt.query_map([], |r| r.get(0))
                     .map_err(|e| e.to_string())?
                     .flatten()
                     .collect()
             } else {
-                stmt.query_map(params![settings.wordlist_filter], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .collect()
+                stmt.query_map(params![settings.wordlist_filter], |r| r.get(0))
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .collect()
             };
             out
         };
 
-        let mut attempts = 0;
-        while chosen_ids.len() < target_count && attempts < 120 {
-            attempts += 1;
-            let Some(id) = Self::pick_weighted_id(&all_candidates) else {
-                break;
-            };
-            if used.contains(&id) {
-                continue;
-            }
-            if mode == "multiple" && attempts < 90 {
+        let learned_count = learned_ids.len() as i64;
+        if learned_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let mut chosen_ids: Vec<i64> = Vec::new();
+        let mut used: HashSet<i64> = HashSet::new();
+
+        // First pass: for multiple-choice mode prefer learned words with >= 2 atomic meanings
+        if mode == "multiple" {
+            for &id in &learned_ids {
+                if chosen_ids.len() >= target_count {
+                    break;
+                }
                 if let Ok(raw) = self.load_raw_word(id) {
-                    if raw.atomic_meanings().len() < 2 {
-                        continue;
+                    if raw.atomic_meanings().len() >= 2 && used.insert(id) {
+                        chosen_ids.push(id);
                     }
                 }
+            }
+        }
+
+        // Second pass: fill remaining slots STRICTLY from other learned words
+        for &id in &learned_ids {
+            if chosen_ids.len() >= target_count {
+                break;
             }
             if used.insert(id) {
                 chosen_ids.push(id);
@@ -1778,8 +1783,6 @@ impl WordMemoryStore {
                         text: txt.clone(),
                     });
                 }
-
-                // Add distractors up to 5 total options
                 let mut d_idx = 0;
                 for d in &distractor_pool {
                     if options.len() >= 5 {
@@ -1811,7 +1814,6 @@ impl WordMemoryStore {
                     pos: String::new(),
                     text: correct_text,
                 });
-
                 let mut d_idx = 0;
                 for d in &distractor_pool {
                     if options.len() >= 4 {
@@ -1834,7 +1836,6 @@ impl WordMemoryStore {
             };
 
             options.shuffle(&mut rng);
-
             questions.push(QuizQuestion {
                 word_id: raw.id,
                 word: raw.word.clone(),
@@ -1850,14 +1851,14 @@ impl WordMemoryStore {
             });
         }
 
-        Ok(questions)
+        Ok((questions, learned_count))
     }
 
     pub fn submit_quiz(
         &self,
         answers: &[QuizAnswerInput],
         today: &str,
-    ) -> Result<(usize, usize, Vec<QuizGradeItem>, PetRewardResult), String> {
+    ) -> Result<(usize, usize, Vec<QuizGradeItem>), String> {
         let mut results: Vec<QuizGradeItem> = Vec::new();
         let mut correct_count = 0usize;
 
@@ -1879,7 +1880,6 @@ impl WordMemoryStore {
                 &ans.correct_text,
                 today,
             )?;
-
             let fallback_meaning = raw.summary_meaning();
             results.push(QuizGradeItem {
                 word_id: ans.word_id,
@@ -1894,19 +1894,7 @@ impl WordMemoryStore {
             });
         }
 
-        let total = answers.len();
-        let exp_delta = (correct_count as i64) * 6 + 15;
-        let mood_delta = if total > 0 && correct_count * 10 >= total * 8 { 8 } else { 4 };
-        let is_great = total > 0 && correct_count * 10 >= total * 7;
-        let msg = if total > 0 && correct_count == total {
-            format!("哇——测试满分 {correct_count}/{total}！前辈太强啦，小咲获得 +{exp_delta} 成长值✨")
-        } else if is_great {
-            format!("测试完成 {correct_count}/{total}！表现超棒，小咲获得 +{exp_delta} 成长值♪")
-        } else {
-            format!("测试完成 {correct_count}/{total}，小咲获得 +{exp_delta} 成长值，一起复习错题吧！")
-        };
-        let reward = self.award_pet_exp(exp_delta, mood_delta, is_great, Some(msg))?;
-        Ok((correct_count, total, results, reward))
+        Ok((correct_count, answers.len(), results))
     }
 
     pub fn list_errors(&self, include_resolved: bool, limit: i64) -> Result<Vec<ErrorLogItem>, String> {
@@ -2311,238 +2299,441 @@ impl WordMemoryStore {
     }
 
     // -------------------------------------------------------------------------
-    // Desktop Pet (Live2D Companion) Persistence & Growth Engine
+    // Random Review of Learned Words & Daily / Weekly / Monthly Progress Stats
     // -------------------------------------------------------------------------
 
-    fn ensure_pet_row(&self) -> Result<(), String> {
+    /// Pick a random already-learned word (`study_progress.reps > 0`).
+    /// Avoids immediate repetition of `exclude_word_id` whenever more than 1 word has been learned.
+    pub fn next_random_learned_word(
+        &self,
+        exclude_word_id: Option<i64>,
+    ) -> Result<(Option<WordCard>, i64), String> {
+        let settings = self.get_settings()?;
+        let learned_count: i64 = if settings.wordlist_filter == "all" {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM study_progress sp
+                     INNER JOIN words w ON w.id = sp.word_id
+                     WHERE sp.reps > 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM study_progress sp
+                     INNER JOIN words w ON w.id = sp.word_id
+                     WHERE sp.reps > 0 AND w.wordlist = ?1",
+                    params![settings.wordlist_filter],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        };
+
+        if learned_count == 0 {
+            return Ok((None, 0));
+        }
+
+        let exclude_id = if learned_count > 1 {
+            exclude_word_id.unwrap_or(-1)
+        } else {
+            -1
+        };
+
+        let picked_id: Option<i64> = if settings.wordlist_filter == "all" {
+            self.conn
+                .query_row(
+                    "SELECT sp.word_id
+                     FROM study_progress sp
+                     INNER JOIN words w ON w.id = sp.word_id
+                     WHERE sp.reps > 0 AND sp.word_id != ?1
+                     ORDER BY RANDOM()
+                     LIMIT 1",
+                    params![exclude_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT sp.word_id
+                     FROM study_progress sp
+                     INNER JOIN words w ON w.id = sp.word_id
+                     WHERE sp.reps > 0 AND w.wordlist = ?1 AND sp.word_id != ?2
+                     ORDER BY RANDOM()
+                     LIMIT 1",
+                    params![settings.wordlist_filter, exclude_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+        };
+
+        match picked_id {
+            Some(id) => {
+                let raw = self.load_raw_word(id)?;
+                let card = self.build_word_card(&raw)?;
+                Ok((Some(card), learned_count))
+            }
+            None => Ok((None, learned_count)),
+        }
+    }
+
+    /// Record a completed card in Random Review mode so it counts toward daily/weekly/monthly progress.
+    pub fn record_free_review(&self, word_id: i64, today: &str) -> Result<(), String> {
         let now = now_sec();
+        let _ = self.conn.execute(
+            "UPDATE study_progress SET last_review_at = ?1 WHERE word_id = ?2",
+            params![now, word_id],
+        );
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO pet_state (id, name, exp, level, mood, interactions, walk_enabled, updated_at)
-                 VALUES (1, '小咲', 0, 1, 85, 0, 1, ?1)",
-                params![now],
+                "INSERT INTO daily_stats (stat_date, new_learned, reviewed, spot_check_total, spot_check_correct, quiz_total, quiz_correct, error_count)
+                 VALUES (?1, 0, 1, 0, 0, 0, 0, 0)
+                 ON CONFLICT(stat_date) DO UPDATE SET reviewed = reviewed + 1",
+                params![today],
             )
-            .map_err(|e| format!("Failed to initialize pet_state: {e}"))?;
+            .map_err(|e| format!("Failed to update daily_stats for review: {e}"))?;
+        let _ = self.conn.execute(
+            "INSERT INTO review_logs (word_id, mode, rating, correct, elapsed_days, scheduled_days, reviewed_at)
+             VALUES (?1, 'free_review', 3, 1, 0.0, 0.0, ?2)",
+            params![word_id, now],
+        );
         Ok(())
     }
 
-    pub fn get_pet_state(&self) -> Result<PetStateData, String> {
-        self.ensure_pet_row()?;
-        let row = self
-            .conn
-            .query_row(
-                "SELECT name, exp, mood, interactions, walk_enabled, pos_x, pos_y
-                 FROM pet_state WHERE id = 1",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)? != 0,
-                        r.get::<_, Option<i64>>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                    ))
-                },
-            )
-            .map_err(|e| format!("Failed to load pet_state: {e}"))?;
-        Ok(pet::build_pet_state(
-            row.0, row.1, row.2, row.3, row.4, row.5, row.6,
-        ))
+    fn shift_month_start(year: i32, month: u32, delta_months: i32) -> (i32, u32) {
+        let total = year * 12 + (month as i32 - 1) + delta_months;
+        let new_year = total.div_euclid(12);
+        let new_month = (total.rem_euclid(12) + 1) as u32;
+        (new_year, new_month)
     }
 
-    pub fn enqueue_pet_event(
-        &self,
-        event_type: &str,
-        message: &str,
-        action: &str,
-        exp_delta: i64,
-        new_level: i64,
-    ) -> Result<i64, String> {
-        let now = now_sec();
-        self.conn
-            .execute(
-                "INSERT INTO pet_events (event_type, message, action, exp_delta, new_level, consumed, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-                params![event_type, message, action, exp_delta, new_level, now],
-            )
-            .map_err(|e| format!("Failed to insert pet event: {e}"))?;
-        let id = self.conn.last_insert_rowid();
-        let _ = self.conn.execute(
-            "DELETE FROM pet_events WHERE consumed = 1 AND id NOT IN (SELECT id FROM pet_events ORDER BY id DESC LIMIT 40)",
-            [],
-        );
-        Ok(id)
+    fn weekday_zh(wd: chrono::Weekday) -> &'static str {
+        match wd {
+            chrono::Weekday::Mon => "周一",
+            chrono::Weekday::Tue => "周二",
+            chrono::Weekday::Wed => "周三",
+            chrono::Weekday::Thu => "周四",
+            chrono::Weekday::Fri => "周五",
+            chrono::Weekday::Sat => "周六",
+            chrono::Weekday::Sun => "周日",
+        }
     }
 
-    pub fn poll_pet_events(&self) -> Result<Vec<PetEventItem>, String> {
-        let items: Vec<PetEventItem> = {
+    /// Aggregate daily / weekly / monthly study progress, review counts, test accuracy, and errors.
+    pub fn get_progress_stats(&self, today: &str, period: &str) -> Result<ProgressStats, String> {
+        let norm_period = match period {
+            "week" => "week",
+            "month" => "month",
+            _ => "day",
+        };
+        let settings = self.get_settings()?;
+        let daily_goal = settings.daily_goal.max(1);
+        let today_date = NaiveDate::parse_from_str(today, "%Y-%m-%d")
+            .unwrap_or_else(|_| Local::now().date_naive());
+
+        // Build ordered time buckets & date range
+        struct BucketDef {
+            key: String,
+            label: String,
+            sub_label: String,
+            start: NaiveDate,
+            end: NaiveDate,
+        }
+
+        let mut defs: Vec<BucketDef> = Vec::new();
+        match norm_period {
+            "day" => {
+                // Last 14 days
+                for offset in (0..14).rev() {
+                    let d = today_date - Duration::days(offset);
+                    let key = d.format("%Y-%m-%d").to_string();
+                    let label = d.format("%m-%d").to_string();
+                    let sub_label = if offset == 0 {
+                        "今天".to_string()
+                    } else if offset == 1 {
+                        "昨天".to_string()
+                    } else {
+                        Self::weekday_zh(d.weekday()).to_string()
+                    };
+                    defs.push(BucketDef {
+                        key,
+                        label,
+                        sub_label,
+                        start: d,
+                        end: d,
+                    });
+                }
+            }
+            "week" => {
+                // Last 8 Monday-to-Sunday weeks
+                let days_from_mon = today_date.weekday().num_days_from_monday() as i64;
+                let this_mon = today_date - Duration::days(days_from_mon);
+                for w_back in (0..8).rev() {
+                    let start = this_mon - Duration::days(w_back * 7);
+                    let end = start + Duration::days(6);
+                    let key = start.format("%Y-%m-%d").to_string();
+                    let label = format!("{}-{}", start.format("%m/%d"), end.format("%m/%d"));
+                    let sub_label = if w_back == 0 {
+                        "本周".to_string()
+                    } else if w_back == 1 {
+                        "上周".to_string()
+                    } else {
+                        format!("{w_back}周前")
+                    };
+                    defs.push(BucketDef {
+                        key,
+                        label,
+                        sub_label,
+                        start,
+                        end,
+                    });
+                }
+            }
+            _ => {
+                // Last 6 calendar months
+                for m_back in (0..6).rev() {
+                    let (y, m) =
+                        Self::shift_month_start(today_date.year(), today_date.month(), -m_back);
+                    let start = NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(today_date);
+                    let (ny, nm) = Self::shift_month_start(y, m, 1);
+                    let next_start = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or(today_date);
+                    let end = next_start - Duration::days(1);
+                    let key = format!("{y:04}-{m:02}");
+                    let label = format!("{m}月");
+                    let sub_label = if m_back == 0 {
+                        "本月".to_string()
+                    } else if m_back == 1 {
+                        "上月".to_string()
+                    } else {
+                        format!("{y}年")
+                    };
+                    defs.push(BucketDef {
+                        key,
+                        label,
+                        sub_label,
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+
+        let range_start = defs
+            .first()
+            .map(|d| d.start.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| today.to_string());
+        let range_end = defs
+            .last()
+            .map(|d| d.end.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| today.to_string());
+
+        // Fetch all daily_stats rows inside [range_start, range_end]
+        #[derive(Default, Clone, Copy)]
+        struct DayRow {
+            new_learned: i64,
+            reviewed: i64,
+            spot_total: i64,
+            spot_correct: i64,
+            quiz_total: i64,
+            quiz_correct: i64,
+            error_count: i64,
+        }
+
+        let mut day_map: HashMap<String, DayRow> = HashMap::new();
+        {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, event_type, message, action, exp_delta, new_level, created_at
-                     FROM pet_events
-                     WHERE consumed = 0
-                     ORDER BY id ASC
-                     LIMIT 10",
+                    "SELECT stat_date, new_learned, reviewed, spot_check_total, spot_check_correct,
+                            quiz_total, quiz_correct, error_count
+                     FROM daily_stats
+                     WHERE stat_date >= ?1 AND stat_date <= ?2",
                 )
-                .map_err(|e| format!("Failed to query pet events: {e}"))?;
+                .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(PetEventItem {
-                        id: r.get(0)?,
-                        event_type: r.get(1)?,
-                        message: r.get(2)?,
-                        action: r.get(3)?,
-                        exp_delta: r.get(4)?,
-                        new_level: r.get(5)?,
-                        created_at: r.get(6)?,
-                    })
+                .query_map(params![range_start, range_end], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        DayRow {
+                            new_learned: r.get(1)?,
+                            reviewed: r.get(2)?,
+                            spot_total: r.get(3)?,
+                            spot_correct: r.get(4)?,
+                            quiz_total: r.get(5)?,
+                            quiz_correct: r.get(6)?,
+                            error_count: r.get(7)?,
+                        },
+                    ))
                 })
-                .map_err(|e| format!("Failed to map pet events: {e}"))?;
-            let mut list = Vec::new();
-            for row in rows {
-                if let Ok(item) = row {
-                    list.push(item);
-                }
+                .map_err(|e| e.to_string())?;
+            for item in rows.flatten() {
+                day_map.insert(item.0, item.1);
             }
-            list
-        };
-
-        if let Some(last) = items.last() {
-            let _ = self.conn.execute(
-                "UPDATE pet_events SET consumed = 1 WHERE consumed = 0 AND id <= ?1",
-                params![last.id],
-            );
         }
 
-        Ok(items)
-    }
+        let mut total_new_learned = 0i64;
+        let mut total_reviewed = 0i64;
+        let mut total_errors = 0i64;
+        let mut total_checks = 0i64;
+        let mut total_correct = 0i64;
+        let mut active_days = 0i64;
+        let mut goal_met_days = 0i64;
+        let mut buckets: Vec<ProgressBucket> = Vec::with_capacity(defs.len());
 
-    pub fn award_pet_exp(
-        &self,
-        exp_delta: i64,
-        mood_delta: i64,
-        is_great: bool,
-        custom_message: Option<String>,
-    ) -> Result<PetRewardResult, String> {
-        let before = self.get_pet_state()?;
-        let new_exp = (before.exp + exp_delta.max(0)).max(0);
-        let new_level = pet::level_for_exp(new_exp);
-        let new_mood = (before.mood + mood_delta).clamp(20, 100);
-        let leveled_up = new_level > before.level;
-        let now = now_sec();
+        for def in &defs {
+            let mut b_new = 0i64;
+            let mut b_rev = 0i64;
+            let mut b_err = 0i64;
+            let mut b_chk_tot = 0i64;
+            let mut b_chk_ok = 0i64;
+            let mut b_goal_days = 0i64;
 
-        self.conn
-            .execute(
-                "UPDATE pet_state SET exp = ?1, level = ?2, mood = ?3, updated_at = ?4 WHERE id = 1",
-                params![new_exp, new_level, new_mood, now],
-            )
-            .map_err(|e| format!("Failed to update pet exp: {e}"))?;
-
-        let action = if leveled_up {
-            match new_level {
-                2 => "nod",
-                3 => "jump",
-                4 => "study",
-                5 => "shy",
-                6 => "cheer",
-                7 => "sleepy",
-                8 => "spin",
-                9 => "starry",
-                10 => "concert",
-                _ => "wave",
-            }
-        } else {
-            pet::reward_action_for_level(new_level, is_great)
-        };
-
-        let message = if leveled_up {
-            let unlocked_name = pet::unlocked_action_name_for_level(new_level);
-            let title = pet::level_title(new_level);
-            format!(
-                "升级啦！小咲升到 Lv.{new_level}（{title}）！解锁新动作 {unlocked_name} 和更多对话啦✨"
-            )
-        } else {
-            custom_message.unwrap_or_else(|| format!("获得 +{exp_delta} 成长值！继续加油哦♪"))
-        };
-
-        let event_type = if leveled_up { "level_up" } else { "exp" };
-        let _ = self.enqueue_pet_event(event_type, &message, action, exp_delta, new_level);
-
-        let after = self.get_pet_state()?;
-        Ok(PetRewardResult {
-            exp_delta,
-            leveled_up,
-            old_level: before.level,
-            new_level,
-            message,
-            action: action.to_string(),
-            state: after,
-        })
-    }
-
-    pub fn pet_interact(
-        &self,
-        kind: &str,
-        requested_action: Option<&str>,
-    ) -> Result<PetInteractResult, String> {
-        let cur = self.get_pet_state()?;
-        let now = now_sec();
-        let next_interactions = cur.interactions + 1;
-        let next_mood = (cur.mood + 2).clamp(20, 100);
-
-        self.conn
-            .execute(
-                "UPDATE pet_state SET interactions = ?1, mood = ?2, updated_at = ?3 WHERE id = 1",
-                params![next_interactions, next_mood, now],
-            )
-            .map_err(|e| format!("Failed to record pet interaction: {e}"))?;
-
-        let seed = (now as u64).wrapping_add(next_interactions as u64 * 17);
-        let (default_action, mut message) = pet::pick_interaction(cur.level, seed, kind);
-
-        let chosen_action = if let Some(req) = requested_action {
-            let trimmed = req.trim();
-            if cur.unlocked_actions.iter().any(|a| a == trimmed) {
-                if let Some(meta) = cur.actions.iter().find(|a| a.id == trimmed) {
-                    message = format!("看我的{}～♪", meta.label);
+            let mut cursor = def.start;
+            while cursor <= def.end {
+                let ds = cursor.format("%Y-%m-%d").to_string();
+                if let Some(row) = day_map.get(&ds) {
+                    let day_done = row.new_learned + row.reviewed;
+                    b_new += row.new_learned;
+                    b_rev += row.reviewed;
+                    b_err += row.error_count;
+                    b_chk_tot += row.spot_total + row.quiz_total;
+                    b_chk_ok += row.spot_correct + row.quiz_correct;
+                    if day_done > 0 || row.spot_total > 0 || row.quiz_total > 0 {
+                        active_days += 1;
+                    }
+                    if day_done >= daily_goal {
+                        goal_met_days += 1;
+                        b_goal_days += 1;
+                    }
                 }
-                trimmed.to_string()
-            } else {
-                default_action.to_string()
+                cursor += Duration::days(1);
             }
-        } else {
-            default_action.to_string()
+
+            let b_studied = b_new + b_rev;
+            let b_acc = if b_chk_tot > 0 {
+                ((b_chk_ok as f64 / b_chk_tot as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+
+            total_new_learned += b_new;
+            total_reviewed += b_rev;
+            total_errors += b_err;
+            total_checks += b_chk_tot;
+            total_correct += b_chk_ok;
+
+            buckets.push(ProgressBucket {
+                key: def.key.clone(),
+                label: def.label.clone(),
+                sub_label: def.sub_label.clone(),
+                new_learned: b_new,
+                reviewed: b_rev,
+                total_studied: b_studied,
+                error_count: b_err,
+                checks_total: b_chk_tot,
+                checks_correct: b_chk_ok,
+                accuracy_percent: b_acc,
+                goal_met: b_goal_days > 0,
+            });
+        }
+
+        // Compute start epoch for recent error words in this period
+        let start_epoch = defs
+            .first()
+            .and_then(|d| d.start.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp() - 86_400)
+            .unwrap_or(0);
+
+        let recent_errors: Vec<ProgressErrorWord> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT e.word_id, e.word, COALESCE(w.phonetic, ''), COALESCE(w.wordlist, ''),
+                            COALESCE(MAX(e.correct_meaning), ''), COUNT(*) AS wrong_count,
+                            MAX(e.created_at) AS last_wrong_at, MIN(e.resolved) AS all_resolved
+                     FROM error_logs e
+                     LEFT JOIN words w ON w.id = e.word_id
+                     WHERE e.created_at >= ?1
+                     GROUP BY e.word_id
+                     ORDER BY wrong_count DESC, last_wrong_at DESC
+                     LIMIT 30",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![start_epoch], |r| {
+                    Ok(ProgressErrorWord {
+                        word_id: r.get(0)?,
+                        word: r.get(1)?,
+                        phonetic: r.get(2)?,
+                        wordlist: r.get(3)?,
+                        summary_meaning: r.get(4)?,
+                        wrong_count: r.get(5)?,
+                        last_wrong_at: r.get(6)?,
+                        resolved: r.get::<_, i64>(7)? != 0,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.flatten().collect()
         };
 
-        let updated = self.get_pet_state()?;
-        Ok(PetInteractResult {
-            action: chosen_action,
-            message,
-            state: updated,
-        })
-    }
-
-    pub fn set_pet_config(
-        &self,
-        walk_enabled: Option<bool>,
-        pos_x: Option<i64>,
-        pos_y: Option<i64>,
-    ) -> Result<PetStateData, String> {
-        let cur = self.get_pet_state()?;
-        let next_walk = walk_enabled.unwrap_or(cur.walk_enabled);
-        let next_x = pos_x.or(cur.pos_x);
-        let next_y = pos_y.or(cur.pos_y);
-        let now = now_sec();
-        self.conn
-            .execute(
-                "UPDATE pet_state SET walk_enabled = ?1, pos_x = ?2, pos_y = ?3, updated_at = ?4 WHERE id = 1",
-                params![if next_walk { 1 } else { 0 }, next_x, next_y, now],
+        let total_words: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM words", [], |r| r.get(0))
+            .unwrap_or(0);
+        let learned_words: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM study_progress WHERE reps > 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        let mastered_words: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM study_progress WHERE state = 'review' AND stability >= 14.0",
+                [],
+                |r| r.get(0),
             )
-            .map_err(|e| format!("Failed to update pet config: {e}"))?;
-        self.get_pet_state()
+            .unwrap_or(0);
+        let unresolved_errors: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM error_logs WHERE resolved = 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        let streak_days = self.compute_streak_days(today);
+        let total_studied = total_new_learned + total_reviewed;
+        let accuracy_percent = if total_checks > 0 {
+            ((total_correct as f64 / total_checks as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        Ok(ProgressStats {
+            period: norm_period.to_string(),
+            today: today.to_string(),
+            range_start,
+            range_end,
+            daily_goal,
+            total_new_learned,
+            total_reviewed,
+            total_studied,
+            total_errors,
+            total_checks,
+            total_correct,
+            accuracy_percent,
+            active_days,
+            goal_met_days,
+            streak_days,
+            total_words,
+            learned_words,
+            mastered_words,
+            unresolved_errors,
+            buckets,
+            recent_errors,
+        })
     }
 }
-

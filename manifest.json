@@ -75,28 +75,24 @@
         "title": "Trigger Test Study Reminder"
       },
       {
-        "command": "wordMemory.getPetState",
-        "title": "Get Desktop Pet State"
+        "command": "wordMemory.nextRandomLearnedWord",
+        "title": "随机复习已学单词",
+        "category": "Word Memory"
       },
       {
-        "command": "wordMemory.pollPetEvents",
-        "title": "Poll Desktop Pet Events"
+        "command": "wordMemory.recordFreeReview",
+        "title": "记录随机复习进度",
+        "category": "Word Memory"
       },
       {
-        "command": "wordMemory.petInteract",
-        "title": "Interact With Desktop Pet"
+        "command": "wordMemory.getProgressStats",
+        "title": "获取日/周/月学习进度",
+        "category": "Word Memory"
       },
       {
-        "command": "wordMemory.setPetConfig",
-        "title": "Update Desktop Pet Config"
-      },
-      {
-        "command": "wordMemory.openStudyWindow",
-        "title": "Open Word Memory Window"
-      },
-      {
-        "command": "wordMemory.showPetWindow",
-        "title": "Show Desktop Pet Window"
+        "command": "wordMemory.getSpeechAudio",
+        "title": "获取单词或例句发音音频",
+        "category": "Word Memory"
       }
     ],
     "settings": [
@@ -171,14 +167,6 @@
         "description": "开启后，周六与周日自动跳过每日学习提醒",
         "type": "boolean",
         "defaultValue": true
-      },
-      {
-        "key": "wordMemory.petWalkEnabled",
-        "section": "extensions",
-        "title": "允许桌面宠物自由走动",
-        "description": "开启后，桌面的小咲会定时在屏幕区域内自然散步移动",
-        "type": "boolean",
-        "defaultValue": true
       }
     ],
     "apps": [
@@ -193,19 +181,6 @@
           "height": 740
         },
         "entry": "dist/index.html"
-      },
-      {
-        "id": "word-memory.pet",
-        "name": "小咲 · 单词宠物",
-        "shortDescription": "日式动漫风格桌面背词陪伴宠物",
-        "icon": "Sparkles",
-        "defaultLaunchMode": "window",
-        "defaultSize": {
-          "width": 216,
-          "height": 252
-        },
-        "entry": "dist/pet.html",
-        "hidden": true
       }
     ]
   }

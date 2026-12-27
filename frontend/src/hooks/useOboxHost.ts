@@ -5,22 +5,6 @@ interface OboxWindowBridge {
   commands?: {
     executeCommand: <T = unknown>(command: string, ...args: unknown[]) => Promise<T>;
   };
-  window?: {
-    getBounds?: () => Promise<{
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-      workArea: { x: number; y: number; width: number; height: number };
-    } | null>;
-    setBounds?: (bounds: {
-      x?: number;
-      y?: number;
-      width?: number;
-      height?: number;
-    }) => Promise<boolean>;
-    closeWindow?: (id: string) => Promise<boolean>;
-  };
   env?: {
     getRuntimeInfo?: () => Promise<{ language?: string }>;
   };
@@ -82,11 +66,7 @@ function applyThemePayload(msg: Record<string, unknown>): void {
   }
   if (msg.themeType === 'light' || msg.themeType === 'dark') {
     root.setAttribute('data-theme', msg.themeType);
-    if (msg.transparent || root.classList.contains('wm-pet-mode')) {
-      root.style.colorScheme = 'normal';
-    } else {
-      root.style.colorScheme = msg.themeType;
-    }
+    root.style.colorScheme = msg.themeType;
   }
   if (msg.glass) {
     root.setAttribute('data-theme-glass', 'true');
