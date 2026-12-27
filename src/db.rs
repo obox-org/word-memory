@@ -2373,8 +2373,7 @@ impl WordMemoryStore {
 
         match picked_id {
             Some(id) => {
-                let raw = self.load_raw_word(id)?;
-                let card = self.build_word_card(&raw)?;
+                let card = self.build_word_card(id)?;
                 Ok((Some(card), learned_count))
             }
             None => Ok((None, learned_count)),

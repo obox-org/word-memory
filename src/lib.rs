@@ -127,19 +127,11 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
             }
         }
     }
-    if let Some(v) = obox.workspace.get_configuration("wordMemory.spotCheckInterval") {
+    if let Some(v) = obox.workspace.get_configuration("wordMemory.errorReviewProbability") {
         if let Some(n) = value_as_i64(&v) {
-            let clamped = n.clamp(2, 20);
-            if clamped != cur.spot_check_interval {
-                cur.spot_check_interval = clamped;
-                changed = true;
-            }
-        }
-    }
-    if let Some(v) = obox.workspace.get_configuration("wordMemory.reminderEnabled") {
-        if let Some(b) = v.as_bool() {
-            if b != cur.reminder_enabled {
-                cur.reminder_enabled = b;
+            let clamped = n.clamp(0, 60);
+            if clamped != cur.error_review_probability {
+                cur.error_review_probability = clamped;
                 changed = true;
             }
         }
@@ -546,9 +538,9 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
                 let query = str_arg(&p, "query").unwrap_or("");
                 let wordlist = str_arg(&p, "wordlist").unwrap_or("all");
                 let limit = p.get("limit").and_then(Value::as_i64).unwrap_or(50);
-                let offset = p.get("offset").and_then(Value::as_i64).unwrap_or(0);
                 let guard = lock_store(&st)?;
-                let (items, total) = guard.search_words(query, wordlist, limit, offset)?;
+                let items = guard.search_words(query, wordlist, limit)?;
+                let total = items.len();
                 Ok(json!({ "ok": true, "items": items, "total": total }))
             }),
     );
@@ -666,9 +658,7 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
     }))
 }
 
-fn deactivate_ext() -> Result<(), String> {
-    Ok(())
-}
+fn deactivate_ext() {}
 
 obox_export_extension!(activate_ext, deactivate_ext);
 
@@ -681,14 +671,34 @@ mod tests {
 
     #[test]
     fn fsrs_intervals_progress_scientifically() {
-        let s0 = FsrsState::default();
-        let (s1, d1) = schedule(&s0, 3, 0.0);
-        assert!(d1 >= 1.0 && s1.stability > 0.0);
-        let (s2, d2) = schedule(&s1, 3, d1);
-        assert!(d2 > d1);
-        let (s3, d3) = schedule(&s2, 1, d2);
-        assert!(d3 <= d2);
-        assert_eq!(s3.lapses, 1);
+        let s0 = FsrsState {
+            state: "new".to_string(),
+            stability: 0.0,
+            difficulty: 0.0,
+            reps: 0,
+            lapses: 0,
+        };
+        let o1 = schedule(&s0, 3, 0.0);
+        assert!(o1.scheduled_days >= 1.0 && o1.stability > 0.0);
+        let s1 = FsrsState {
+            state: o1.state.clone(),
+            stability: o1.stability,
+            difficulty: o1.difficulty,
+            reps: o1.reps,
+            lapses: o1.lapses,
+        };
+        let o2 = schedule(&s1, 3, o1.scheduled_days);
+        assert!(o2.scheduled_days > o1.scheduled_days);
+        let s2 = FsrsState {
+            state: o2.state.clone(),
+            stability: o2.stability,
+            difficulty: o2.difficulty,
+            reps: o2.reps,
+            lapses: o2.lapses,
+        };
+        let o3 = schedule(&s2, 1, o2.scheduled_days);
+        assert!(o3.scheduled_days <= o2.scheduled_days);
+        assert_eq!(o3.lapses, 1);
     }
 
     #[test]
