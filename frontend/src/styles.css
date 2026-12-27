@@ -1497,3 +1497,92 @@ select {
     border-bottom: 1px solid var(--wb-border);
   }
 }
+
+
+/* ============================================================================
+   Daily Goal Completion Celebration Screen
+   ============================================================================ */
+
+.wm-progress-bar-fill.is-complete {
+  background: var(--wm-ok);
+}
+
+.wm-goal-celebrate {
+  align-items: center;
+  text-align: center;
+  padding: 28px 24px 24px;
+  gap: 14px;
+}
+
+.wm-goal-celebrate-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--wb-accent-soft);
+  color: var(--wb-accent);
+  border: 1px solid var(--wb-border);
+}
+
+.wm-goal-celebrate-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--wb-text);
+  letter-spacing: -0.01em;
+}
+
+.wm-goal-celebrate-desc {
+  margin: 0;
+  max-width: 440px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--wb-text-secondary);
+}
+
+.wm-goal-celebrate-metrics {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--wb-border);
+  border-radius: 10px;
+  background: var(--wb-surface-elevated);
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.wm-goal-metric {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-right: 1px solid var(--wb-border);
+}
+
+.wm-goal-metric:last-child {
+  border-right: none;
+}
+
+.wm-goal-metric-label {
+  font-size: 11px;
+  color: var(--wb-text-muted);
+}
+
+.wm-goal-metric-val {
+  font-family: var(--wm-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--wb-text);
+}
+
+.wm-goal-celebrate-actions {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 6px;
+}

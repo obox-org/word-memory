@@ -160,10 +160,9 @@
         "key": "wordMemory.reminderTimes",
         "section": "extensions",
         "title": "每日定时提醒时间",
-        "description": "支持设置多个时间，用逗号分隔（24小时制，如 09:00, 12:30, 21:00；留空则关闭提醒）",
-        "type": "string",
-        "defaultValue": "09:00, 21:00",
-        "placeholder": "09:00, 12:30, 21:00"
+        "description": "通过时间选择器添加或编辑多个每日学习提醒时间（24小时制）；清空全部时间则关闭提醒",
+        "type": "timeList",
+        "defaultValue": "09:00, 21:00"
       },
       {
         "key": "wordMemory.weekendRest",

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   RefreshCw,
   Sparkles,
+  Trophy,
   Volume2,
   XCircle,
 } from 'lucide-react';
@@ -25,6 +26,24 @@ interface StudyViewProps {
   onAccentChange: (accent: SpeechAccent) => void;
   onDashboardUpdate: (stats: DashboardStats) => void;
   onError: (msg: string) => void;
+}
+
+function getCelebratedGoalForToday(today: string): number {
+  try {
+    const raw = window.localStorage.getItem(`wm:goal-celebrated:${today}`);
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function setCelebratedGoalForToday(today: string, goal: number): void {
+  try {
+    window.localStorage.setItem(`wm:goal-celebrated:${today}`, String(goal));
+  } catch {
+    // ignore storage failures
+  }
 }
 
 export const StudyView: React.FC<StudyViewProps> = ({
@@ -50,6 +69,9 @@ export const StudyView: React.FC<StudyViewProps> = ({
   // Spot-check interaction state
   const [spotSelectedId, setSpotSelectedId] = useState<string | null>(null);
   const [spotSubmitted, setSpotSubmitted] = useState<boolean>(false);
+
+  // Daily goal completion celebration state (never triggered by 上一个)
+  const [showGoalCelebration, setShowGoalCelebration] = useState<boolean>(false);
 
   const speechEngineMode = dashboard?.settings.speechEngine ?? 'auto';
   const playAudio = useCallback(
@@ -172,6 +194,8 @@ export const StudyView: React.FC<StudyViewProps> = ({
 
   const handlePrevious = useCallback(() => {
     if (!canGoPrevious) return;
+    // Going to previous card must NEVER show the goal celebration screen
+    setShowGoalCelebration(false);
     if (historyCursor === null) {
       const lastIdx = historyCards.length - 1;
       if (lastIdx >= 0) {
@@ -183,6 +207,12 @@ export const StudyView: React.FC<StudyViewProps> = ({
       resetCardVisibility();
     }
   }, [canGoPrevious, historyCards.length, historyCursor, resetCardVisibility]);
+
+  const handleContinueAfterGoal = useCallback(async () => {
+    if (loading || submitting) return;
+    setShowGoalCelebration(false);
+    await fetchNextCard(false, liveData?.card.id);
+  }, [fetchNextCard, liveData?.card.id, loading, submitting]);
 
   const handleNext = useCallback(async () => {
     if (loading || submitting) return;
@@ -212,20 +242,30 @@ export const StudyView: React.FC<StudyViewProps> = ({
       return;
     }
 
-    // 3. Regular study card -> mark studied in SQLite, push to today's history, load next card
+    // 3. Regular study card -> mark studied in SQLite, push to today's history, check daily goal
     setSubmitting(true);
     try {
+      const today = getLocalToday();
       const res = await invokeWordCommand<{
         ok: boolean;
         card?: WordCard;
         dashboard?: DashboardStats;
       }>('wordMemory.markStudied', {
         wordId: liveData.card.id,
-        today: getLocalToday(),
+        today,
       });
       appendHistoryCard(res?.card ?? liveData.card);
       if (res?.dashboard) {
         onDashboardUpdate(res.dashboard);
+        const nextGoal = res.dashboard.settings.dailyGoal;
+        const nextDone = res.dashboard.todayTotalDone;
+        if (nextGoal > 0 && nextDone >= nextGoal && getCelebratedGoalForToday(today) < nextGoal) {
+          setCelebratedGoalForToday(today, nextGoal);
+          stopSpeech();
+          setSpeakingKey(null);
+          setShowGoalCelebration(true);
+          return;
+        }
       }
       await fetchNextCard(false, liveData.card.id);
     } catch (err) {
@@ -298,6 +338,17 @@ export const StudyView: React.FC<StudyViewProps> = ({
         return;
       }
 
+      if (showGoalCelebration) {
+        if (e.key === 'ArrowRight' || e.key === 'Enter') {
+          e.preventDefault();
+          void handleContinueAfterGoal();
+        } else if (e.key === 'ArrowLeft' && canGoPrevious) {
+          e.preventDefault();
+          handlePrevious();
+        }
+        return;
+      }
+
       if (inUnfinishedSpotCheck) {
         return;
       }
@@ -346,6 +397,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
     canGoPrevious,
     examplePeeked,
     fetchNextCard,
+    handleContinueAfterGoal,
     handleNext,
     handlePrevious,
     historyCards,
@@ -356,6 +408,7 @@ export const StudyView: React.FC<StudyViewProps> = ({
     loading,
     playAudio,
     revealMode,
+    showGoalCelebration,
     spotSubmitted,
     submitting,
   ]);
@@ -390,6 +443,74 @@ export const StudyView: React.FC<StudyViewProps> = ({
             重新加载
           </button>
         </div>
+      </div>
+    );
+  }
+
+  // Daily Goal Completed Celebration Screen (never displayed when stepping back via 上一个)
+  if (historyCursor === null && showGoalCelebration) {
+    return (
+      <div className="wm-study-stage">
+        <div className="wm-progress-strip">
+          <span>
+            今日进度 {done} / {goal} 词 · 目标已达成
+          </span>
+          <span>连续打卡 {dashboard?.streakDays ?? 1} 天</span>
+        </div>
+        <div className="wm-progress-bar-track">
+          <div className="wm-progress-bar-fill is-complete" style={{ width: '100%' }} />
+        </div>
+
+        <section className="wm-card wm-goal-celebrate" aria-label="今日学习目标已达成">
+          <div className="wm-goal-celebrate-icon" aria-hidden="true">
+            <Trophy size={26} />
+          </div>
+          <h2 className="wm-goal-celebrate-title">太棒了，今日学习目标已完成！</h2>
+          <p className="wm-goal-celebrate-desc">
+            你已完成今天设定的 {goal} 词学习计划，记忆曲线已自动同步更新。可以点击下方继续加练，或稍后再回来复习巩固。
+          </p>
+
+          <div className="wm-goal-celebrate-metrics">
+            <div className="wm-goal-metric">
+              <span className="wm-goal-metric-label">今日已完成</span>
+              <strong className="wm-goal-metric-val">{done} 词</strong>
+            </div>
+            <div className="wm-goal-metric">
+              <span className="wm-goal-metric-label">新词 / 复习</span>
+              <strong className="wm-goal-metric-val">
+                {dashboard?.todayNewLearned ?? 0} / {dashboard?.todayReviewed ?? 0}
+              </strong>
+            </div>
+            <div className="wm-goal-metric">
+              <span className="wm-goal-metric-label">连续打卡</span>
+              <strong className="wm-goal-metric-val">{dashboard?.streakDays ?? 1} 天</strong>
+            </div>
+          </div>
+
+          <div className="wm-goal-celebrate-actions">
+            {canGoPrevious && (
+              <button
+                type="button"
+                className="wm-nav-step-btn"
+                onClick={handlePrevious}
+                title="回顾刚刚学习过的单词 (快捷键 ←)"
+              >
+                <ArrowLeft size={15} />
+                上一个
+              </button>
+            )}
+            <button
+              type="button"
+              className="wm-nav-step-btn is-primary"
+              disabled={loading || submitting}
+              onClick={() => void handleContinueAfterGoal()}
+              title="继续学习更多单词 (快捷键 Enter / →)"
+            >
+              继续学习
+              <ArrowRight size={15} />
+            </button>
+          </div>
+        </section>
       </div>
     );
   }
