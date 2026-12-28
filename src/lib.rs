@@ -12,6 +12,73 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const EXT_ID: &str = "word-memory.chenzhi";
+const APP_ID: &str = "word-memory.app";
+
+#[derive(Clone, Debug)]
+struct NavigationIntent {
+    seq: u64,
+    tab: String,
+    sub_tab: Option<String>,
+    query: Option<String>,
+}
+
+struct NavigationState {
+    next_seq: u64,
+    latest: Option<NavigationIntent>,
+}
+
+impl NavigationState {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            latest: None,
+        }
+    }
+
+    fn set_intent(
+        &mut self,
+        tab: &str,
+        sub_tab: Option<String>,
+        query: Option<String>,
+    ) -> NavigationIntent {
+        self.next_seq += 1;
+        let intent = NavigationIntent {
+            seq: self.next_seq,
+            tab: tab.to_string(),
+            sub_tab,
+            query,
+        };
+        self.latest = Some(intent.clone());
+        intent
+    }
+
+    fn get_if_newer(&self, last_seq: u64) -> Option<NavigationIntent> {
+        self.latest
+            .as_ref()
+            .filter(|intent| intent.seq > last_seq)
+            .cloned()
+    }
+}
+
+fn normalize_nav_target(
+    raw_tab: &str,
+    raw_sub_tab: Option<&str>,
+) -> (&'static str, Option<String>) {
+    match raw_tab.trim().to_ascii_lowercase().as_str() {
+        "review" => ("review", None),
+        "quiz" | "test" => ("quiz", None),
+        "progress" | "stats" => ("progress", None),
+        "errors" | "mistakes" => ("lexicon", Some("errors".to_string())),
+        "lexicon" | "words" | "vocab" => {
+            let sub = match raw_sub_tab.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("errors") => Some("errors".to_string()),
+                _ => Some("words".to_string()),
+            };
+            ("lexicon", sub)
+        }
+        _ => ("study", None),
+    }
+}
 
 fn lock_store(
     shared: &Arc<Mutex<WordMemoryStore>>,
@@ -634,6 +701,127 @@ fn activate_ext(ctx: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
             }),
     );
 
+    // Navigation deep-link commands (`obox://word-memory.chenzhi/{command}`)
+    let nav_state = Arc::new(Mutex::new(NavigationState::new()));
+
+    let nav_routes: [(&str, &str, Option<&str>); 6] = [
+        ("study", "study", None),
+        ("review", "review", None),
+        ("quiz", "quiz", None),
+        ("progress", "progress", None),
+        ("lexicon", "lexicon", Some("words")),
+        ("errors", "lexicon", Some("errors")),
+    ];
+
+    for (cmd_name, default_tab, default_sub) in nav_routes {
+        let nav_ref = Arc::clone(&nav_state);
+        let api_nav = obox.clone();
+        ctx.subscriptions.push(
+            obox.commands.register_command(cmd_name, move |args| {
+                let payload = args.first().cloned().unwrap_or(Value::Null);
+                let query = str_arg(&payload, "q")
+                    .or_else(|| str_arg(&payload, "query"))
+                    .or_else(|| str_arg(&payload, "word"))
+                    .map(|s| s.chars().take(120).collect::<String>());
+                let sub_tab = if default_tab == "lexicon" {
+                    if let Some(explicit_sub) = str_arg(&payload, "subTab").or_else(|| str_arg(&payload, "sub_tab")) {
+                        if explicit_sub.eq_ignore_ascii_case("errors") {
+                            Some("errors".to_string())
+                        } else {
+                            Some("words".to_string())
+                        }
+                    } else if query.is_some() {
+                        Some("words".to_string())
+                    } else {
+                        default_sub.map(|s| s.to_string())
+                    }
+                } else {
+                    default_sub.map(|s| s.to_string())
+                };
+                let intent = {
+                    let mut guard = nav_ref
+                        .lock()
+                        .map_err(|_| "Navigation state mutex poisoned".to_string())?;
+                    guard.set_intent(default_tab, sub_tab, query)
+                };
+                api_nav.apps.open(APP_ID, None);
+                Ok(json!({
+                    "ok": true,
+                    "seq": intent.seq,
+                    "tab": intent.tab,
+                    "subTab": intent.sub_tab,
+                    "query": intent.query
+                }))
+            }),
+        );
+    }
+
+    // Generic `open` command (`obox://word-memory.chenzhi/open?tab=...`)
+    let nav_open = Arc::clone(&nav_state);
+    let api_open = obox.clone();
+    ctx.subscriptions.push(
+        obox.commands.register_command("open", move |args| {
+            let payload = args.first().cloned().unwrap_or(Value::Null);
+            let raw_tab = str_arg(&payload, "tab").unwrap_or("study");
+            let raw_sub = str_arg(&payload, "subTab").or_else(|| str_arg(&payload, "sub_tab"));
+            let query = str_arg(&payload, "q")
+                .or_else(|| str_arg(&payload, "query"))
+                .or_else(|| str_arg(&payload, "word"))
+                .map(|s| s.chars().take(120).collect::<String>());
+            let (tab, mut sub_tab) = normalize_nav_target(raw_tab, raw_sub);
+            if tab == "lexicon" && query.is_some() && raw_sub.is_none() {
+                sub_tab = Some("words".to_string());
+            }
+            let intent = {
+                let mut guard = nav_open
+                    .lock()
+                    .map_err(|_| "Navigation state mutex poisoned".to_string())?;
+                guard.set_intent(tab, sub_tab, query)
+            };
+            api_open.apps.open(APP_ID, None);
+            Ok(json!({
+                "ok": true,
+                "seq": intent.seq,
+                "tab": intent.tab,
+                "subTab": intent.sub_tab,
+                "query": intent.query
+            }))
+        }),
+    );
+
+    // Micro-frontend queries latest pending navigation intent (`lastSeq`)
+    let nav_poll = Arc::clone(&nav_state);
+    ctx.subscriptions.push(
+        obox.commands
+            .register_command("wordMemory.getNavigationIntent", move |args| {
+                let payload = args.first().cloned().unwrap_or(Value::Null);
+                let last_seq = payload
+                    .get("lastSeq")
+                    .and_then(value_as_i64)
+                    .map(|n| n.max(0) as u64)
+                    .unwrap_or(0);
+                let guard = nav_poll
+                    .lock()
+                    .map_err(|_| "Navigation state mutex poisoned".to_string())?;
+                if let Some(intent) = guard.get_if_newer(last_seq) {
+                    Ok(json!({
+                        "ok": true,
+                        "intent": {
+                            "seq": intent.seq,
+                            "tab": intent.tab,
+                            "subTab": intent.sub_tab,
+                            "query": intent.query
+                        }
+                    }))
+                } else {
+                    Ok(json!({
+                        "ok": true,
+                        "intent": Value::Null
+                    }))
+                }
+            }),
+    );
+
     Ok(json!({
         "ok": true,
         "dbPath": db_path_str
@@ -786,5 +974,27 @@ test,tɛst
         assert!(!eng_info.status_text.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protocol_navigation_state_tracks_sequence_and_targets() {
+        let mut nav = super::NavigationState::new();
+        assert!(nav.get_if_newer(0).is_none());
+
+        let i1 = nav.set_intent("study", None, None);
+        assert_eq!(i1.seq, 1);
+        assert_eq!(i1.tab, "study");
+        assert!(nav.get_if_newer(0).is_some());
+        assert!(nav.get_if_newer(1).is_none());
+
+        let (tab, sub) = super::normalize_nav_target("errors", None);
+        assert_eq!(tab, "lexicon");
+        assert_eq!(sub.as_deref(), Some("errors"));
+
+        let i2 = nav.set_intent("lexicon", Some("words".to_string()), Some("abandon".to_string()));
+        assert_eq!(i2.seq, 2);
+        let fetched = nav.get_if_newer(1).expect("should return newer intent");
+        assert_eq!(fetched.seq, 2);
+        assert_eq!(fetched.query.as_deref(), Some("abandon"));
     }
 }

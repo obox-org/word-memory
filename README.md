@@ -9,3 +9,15 @@
 - **FSRS-5 记忆曲线与三态卡片**：按词表词频加权随机抽词，支持 `隐藏` / `显示词性` / `全显示` 三态小卡片、随机复习、随机抽查、已学词单多选测试与每日/周/月进度统计。
 - **纯离线本地发音（2+1 引擎）**：自动检测系统离线语音（Windows SAPI / Linux espeak-ng 等）并支持本地 IPA 音标共振峰合成兜底。
 - **每日多时段提醒与 CSV 覆盖导入**：在系统设置中可视化选择提醒时间，支持严格校验全部 36 列的 CSV 上传覆盖导入。
+
+## `obox://` 协议快捷跳转
+
+支持通过系统 `obox://` 协议直接打开「单词记忆」微前端并跳转到对应界面：
+
+- `obox://word-memory.chenzhi/study` — 跳转到**学习**界面
+- `obox://word-memory.chenzhi/review` — 跳转到**复习**界面
+- `obox://word-memory.chenzhi/quiz` — 跳转到**测试**界面
+- `obox://word-memory.chenzhi/progress` — 跳转到**进度**界面
+- `obox://word-memory.chenzhi/lexicon` — 跳转到**词库检索**界面（支持 `?q=关键词`）
+- `obox://word-memory.chenzhi/errors` — 跳转到**错题本**界面
+- `obox://word-memory.chenzhi/open?tab=study` — 跳转到指定界面

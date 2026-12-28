@@ -204,3 +204,10 @@ export interface SpeechEngineInfo {
   osTtsVoices: string[];
   statusText: string;
 }
+
+export interface NavigationIntent {
+  seq: number;
+  tab: NavTab;
+  subTab?: 'errors' | 'words' | null;
+  query?: string | null;
+}

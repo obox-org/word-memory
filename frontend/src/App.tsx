@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, BookOpen, ClipboardCheck, Library, Repeat, X } from 'lucide-react';
-import type { DashboardStats, NavTab, SpeechAccent, SpeechEngineInfo } from './types';
+import type { DashboardStats, NavTab, NavigationIntent, SpeechAccent, SpeechEngineInfo } from './types';
 import {
   getLocalHHMM,
   getLocalToday,
@@ -23,6 +23,12 @@ export const App: React.FC = () => {
   const [accent, setAccent] = useState<SpeechAccent>(() => getSavedAccent());
   const [progressRefreshSignal, setProgressRefreshSignal] = useState<number>(0);
   const [notice, setNotice] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [lexiconNavSignal, setLexiconNavSignal] = useState<{
+    seq: number;
+    subTab?: 'errors' | 'words';
+    query?: string;
+  } | null>(null);
+  const lastNavSeqRef = useRef<number>(0);
 
   const handleAccentChange = useCallback((next: SpeechAccent) => {
     setAccent(next);
@@ -59,15 +65,60 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const syncNavigationIntent = useCallback(async () => {
+    try {
+      const res = await invokeWordCommand<{ ok: boolean; intent?: NavigationIntent | null }>(
+        'wordMemory.getNavigationIntent',
+        { lastSeq: lastNavSeqRef.current },
+      );
+      const intent = res?.intent;
+      if (!intent || intent.seq <= lastNavSeqRef.current) return;
+      lastNavSeqRef.current = intent.seq;
+      const validTabs: NavTab[] = ['study', 'review', 'quiz', 'progress', 'lexicon'];
+      const nextTab: NavTab = validTabs.includes(intent.tab) ? intent.tab : 'study';
+      stopSpeech();
+      setTab(nextTab);
+      if (nextTab === 'lexicon') {
+        setLexiconNavSignal({
+          seq: intent.seq,
+          subTab: intent.subTab === 'errors' ? 'errors' : 'words',
+          query: typeof intent.query === 'string' ? intent.query : undefined,
+        });
+      }
+    } catch {
+      // Ignore if extension host is not ready yet
+    }
+  }, []);
+
   useEffect(() => {
     void loadDashboard();
-    // Refresh dashboard & synced host settings whenever user returns from System Settings
+    void syncNavigationIntent();
+    // Refresh dashboard & check deep-link navigation intent on focus / visibility / host activation
     const onFocus = () => {
       void loadDashboard();
+      void syncNavigationIntent();
+    };
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void syncNavigationIntent();
+      }
+    };
+    const onHostMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string } | null;
+      if (data && data.type === 'obox:app-activated') {
+        void loadDashboard();
+        void syncNavigationIntent();
+      }
     };
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [loadDashboard]);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('message', onHostMessage);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('message', onHostMessage);
+    };
+  }, [loadDashboard, syncNavigationIntent]);
 
   // Poll configured reminders every 30s (respects weekendRest & per-day dedup in SQLite)
   useEffect(() => {
@@ -248,6 +299,7 @@ export const App: React.FC = () => {
             totalWords={dashboard?.totalWords ?? 0}
             accent={accent}
             speechEngineMode={speechEngineMode}
+            navSignal={lexiconNavSignal}
             onSuccess={showSuccess}
             onError={showError}
             onRefreshDashboard={() => void loadDashboard()}

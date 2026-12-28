@@ -15,6 +15,7 @@ interface LexiconViewProps {
   totalWords: number;
   accent: SpeechAccent;
   speechEngineMode: SpeechEngineMode;
+  navSignal?: { seq: number; subTab?: 'errors' | 'words'; query?: string } | null;
   onSuccess: (msg: string) => void;
   onError: (msg: string) => void;
   onRefreshDashboard: () => void;
@@ -47,6 +48,7 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
   totalWords,
   accent,
   speechEngineMode,
+  navSignal,
   onSuccess,
   onError,
   onRefreshDashboard,
@@ -65,6 +67,20 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
   const [showColumns, setShowColumns] = useState<boolean>(false);
   const [speakingKey, setSpeakingKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastNavSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!navSignal || navSignal.seq <= lastNavSeqRef.current) return;
+    lastNavSeqRef.current = navSignal.seq;
+    if (navSignal.query !== undefined) {
+      setQuery(navSignal.query);
+    }
+    if (navSignal.subTab) {
+      setSubTab(navSignal.subTab);
+    } else if (navSignal.query) {
+      setSubTab('words');
+    }
+  }, [navSignal]);
 
   const playAudio = useCallback(
     async (key: string, text: string, phonetic?: string) => {

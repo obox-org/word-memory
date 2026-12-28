@@ -103,6 +103,46 @@
         "command": "wordMemory.getSpeechEngineInfo",
         "title": "检测本地离线语音引擎状态",
         "category": "Word Memory"
+      },
+      {
+        "command": "study",
+        "title": "打开学习界面",
+        "category": "Word Memory"
+      },
+      {
+        "command": "review",
+        "title": "打开随机复习界面",
+        "category": "Word Memory"
+      },
+      {
+        "command": "quiz",
+        "title": "打开单词测试界面",
+        "category": "Word Memory"
+      },
+      {
+        "command": "progress",
+        "title": "打开学习进度界面",
+        "category": "Word Memory"
+      },
+      {
+        "command": "lexicon",
+        "title": "打开词库检索界面",
+        "category": "Word Memory"
+      },
+      {
+        "command": "errors",
+        "title": "打开错题本界面",
+        "category": "Word Memory"
+      },
+      {
+        "command": "open",
+        "title": "打开单词记忆指定页面",
+        "category": "Word Memory"
+      },
+      {
+        "command": "wordMemory.getNavigationIntent",
+        "title": "读取界面跳转意图",
+        "category": "Word Memory"
       }
     ],
     "settings": [
