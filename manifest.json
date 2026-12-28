@@ -132,21 +132,25 @@
         "key": "wordMemory.wordlistFilter",
         "section": "extensions",
         "title": "优先学习词表",
-        "description": "选择学习与测试时的词库范围",
+        "description": "选择学习、复习与测试时的词库范围（跨词表重复词汇不会重复学习，只会被复习和测试）",
         "type": "select",
         "defaultValue": "all",
         "options": [
           {
             "value": "all",
-            "label": "全部词库（NGSL 1.2 + TSL 1.2）"
+            "label": "全部词库（NGSL 1.2 + TSL 1.2 + TOEIC 核心词汇）"
           },
           {
             "value": "NGSL 1.2",
-            "label": "仅 NGSL 1.2 通用核心词"
+            "label": "仅 NGSL 1.2 通用核心词（2,809 词）"
           },
           {
             "value": "TSL 1.2",
-            "label": "仅 TSL 1.2 托业商务词"
+            "label": "仅 TSL 1.2 托业商务词（1,250 词）"
+          },
+          {
+            "value": "TOEIC 核心词汇",
+            "label": "仅 TOEIC 990 核心词汇（1,465 词）"
           }
         ]
       },

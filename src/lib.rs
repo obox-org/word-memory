@@ -65,6 +65,7 @@ fn sync_host_settings(obox: &OboxApi, store: &WordMemoryStore) {
             let next = match s.trim() {
                 "NGSL 1.2" => "NGSL 1.2".to_string(),
                 "TSL 1.2" => "TSL 1.2".to_string(),
+                "TOEIC 核心词汇" => "TOEIC 核心词汇".to_string(),
                 _ => "all".to_string(),
             };
             if next != cur.wordlist_filter {

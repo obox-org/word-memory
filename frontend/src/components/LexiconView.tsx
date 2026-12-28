@@ -297,6 +297,7 @@ export const LexiconView: React.FC<LexiconViewProps> = ({
               <option value="all">全部词表</option>
               <option value="NGSL 1.2">NGSL 1.2</option>
               <option value="TSL 1.2">TSL 1.2</option>
+              <option value="TOEIC 核心词汇">TOEIC 核心词汇</option>
             </select>
           </div>
         )}

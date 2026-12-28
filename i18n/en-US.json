@@ -1,6 +1,6 @@
 {
   "ext.name": "Word Memory",
-  "ext.desc": "High-efficiency English vocabulary trainer built with Rust, SQLite3, FSRS-5 spaced repetition, and React + Vite. Bundled with NGSL 1.2 + TSL 1.2 core lexicon, rank-weighted study cards, random spot-checks, single/multi-choice quizzes, daily reminders, and CSV import.",
+  "ext.desc": "High-efficiency English vocabulary trainer built with Rust, SQLite3, FSRS-5 spaced repetition, and React + Vite. Bundled with NGSL 1.2, TSL 1.2, and TOEIC 990 core wordlists with cross-list deduplication (learned words are only reviewed and tested, never re-learned), offline speech, progress analytics, and CSV import.",
   "app.name": "Word Memory",
   "app.desc": "FSRS-5 spaced repetition, spot-checks, quizzes, and reminders"
 }

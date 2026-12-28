@@ -94,7 +94,7 @@ jobs:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"
         run: |
-          python -c "import sqlite3; c=sqlite3.connect('assets/vocab_seed.db'); n=c.execute('SELECT COUNT(*) FROM words').fetchone()[0]; print('Seed DB words:', n); assert n == 4059"
+          python -c "import sqlite3; c=sqlite3.connect('assets/vocab_seed.db'); n=c.execute('SELECT COUNT(*) FROM words').fetchone()[0]; m=dict(c.execute('SELECT wordlist, COUNT(*) FROM word_wordlists GROUP BY wordlist').fetchall()); print('Seed DB unique words:', n, 'memberships:', m); assert n == 4900 and m.get('NGSL 1.2') == 2809 and m.get('TSL 1.2') == 1250 and m.get('TOEIC 核心词汇') == 1465"
 
       - name: Compile Rust extension & package .oix (${{ matrix.target }})
         env:

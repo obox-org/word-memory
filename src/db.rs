@@ -97,6 +97,15 @@ CREATE INDEX IF NOT EXISTS idx_words_rank ON words(rank);
 CREATE INDEX IF NOT EXISTS idx_words_wordlist_rank ON words(wordlist, rank);
 CREATE INDEX IF NOT EXISTS idx_words_word ON words(word);
 
+CREATE TABLE IF NOT EXISTS word_wordlists (
+    word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+    wordlist TEXT NOT NULL,
+    rank INTEGER NOT NULL DEFAULT 9999,
+    PRIMARY KEY (word_id, wordlist)
+);
+CREATE INDEX IF NOT EXISTS idx_word_wordlists_list_rank ON word_wordlists(wordlist, rank);
+CREATE INDEX IF NOT EXISTS idx_word_wordlists_word ON word_wordlists(word_id);
+
 CREATE TABLE IF NOT EXISTS study_progress (
     word_id INTEGER PRIMARY KEY REFERENCES words(id) ON DELETE CASCADE,
     word TEXT NOT NULL,
@@ -606,6 +615,10 @@ impl WordMemoryStore {
             .map_err(|e| format!("Failed to seed setting {k}: {e}"))?;
         }
 
+        // Ensure word_wordlists is populated for legacy DBs and merge new wordlists (e.g., TOEIC 核心词汇)
+        // from assets/vocab_seed.db without ever touching existing study_progress or logs.
+        Self::ensure_wordlists_synced(&conn, &base_dir.join(SEED_DB_REL_PATH))?;
+
         let mut rng = rand::thread_rng();
         Ok(Self {
             db_path,
@@ -614,6 +627,88 @@ impl WordMemoryStore {
             next_spot_check_threshold: rng.gen_range(3..=5),
             last_served_word_id: None,
         })
+    }
+
+    fn ensure_wordlists_synced(conn: &Connection, seed_path: &Path) -> Result<(), String> {
+        // Backfill simple single-wordlist rows into word_wordlists if missing
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO word_wordlists (word_id, wordlist, rank)
+             SELECT id, wordlist, rank FROM words
+             WHERE TRIM(wordlist) != '' AND wordlist NOT LIKE '%·%'",
+            [],
+        );
+
+        let seed_ver: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'seed_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or_default();
+
+        let has_toeic: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM word_wordlists WHERE wordlist = 'TOEIC 核心词汇'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        if seed_ver == "2" && has_toeic > 0 {
+            return Ok(());
+        }
+        if !seed_path.is_file() {
+            return Ok(());
+        }
+
+        let seed_str = seed_path.to_string_lossy().to_string();
+        conn.execute("ATTACH DATABASE ?1 AS seed", params![seed_str])
+            .map_err(|e| format!("Failed to attach seed DB for upgrade: {e}"))?;
+
+        let merge_result = conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT OR IGNORE INTO main.words (
+                 wordlist, rank, word, phonetic,
+                 pos_n, pos_v, pos_adj, pos_adv, pos_prep, pos_pron, pos_conj, pos_aux, pos_art, pos_num, pos_interj, pos_part, pos_other,
+                 en_brief, en_n, en_v, en_adj, en_adv, en_prep, en_pron, en_conj, en_aux, en_art, en_num, en_interj, en_part, en_other,
+                 example_en, example_zh, domain_def, inflection, example_source, updated_at
+             )
+             SELECT
+                 wordlist, rank, word, phonetic,
+                 pos_n, pos_v, pos_adj, pos_adv, pos_prep, pos_pron, pos_conj, pos_aux, pos_art, pos_num, pos_interj, pos_part, pos_other,
+                 en_brief, en_n, en_v, en_adj, en_adv, en_prep, en_pron, en_conj, en_aux, en_art, en_num, en_interj, en_part, en_other,
+                 example_en, example_zh, domain_def, inflection, example_source, updated_at
+             FROM seed.words;
+
+             INSERT OR REPLACE INTO main.word_wordlists (word_id, wordlist, rank)
+             SELECT mw.id, swl.wordlist, swl.rank
+             FROM seed.word_wordlists swl
+             INNER JOIN seed.words sw ON sw.id = swl.word_id
+             INNER JOIN main.words mw ON LOWER(mw.word) = LOWER(sw.word);
+
+             UPDATE main.words
+             SET wordlist = (
+                 SELECT sw.wordlist
+                 FROM seed.words sw
+                 WHERE LOWER(sw.word) = LOWER(main.words.word)
+                 LIMIT 1
+             )
+             WHERE EXISTS (
+                 SELECT 1 FROM seed.words sw WHERE LOWER(sw.word) = LOWER(main.words.word)
+             );
+
+             INSERT INTO main.settings (key, value) VALUES ('seed_version', '2')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+             COMMIT;",
+        );
+
+        if merge_result.is_err() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        let _ = conn.execute("DETACH DATABASE seed", []);
+        merge_result.map_err(|e| format!("Failed to merge seed wordlists: {e}"))
     }
 
     pub fn get_settings(&self) -> Result<SettingsData, String> {
@@ -691,7 +786,7 @@ impl WordMemoryStore {
         clean_times.sort();
 
         let wordlist_filter = match input.wordlist_filter.as_str() {
-            "NGSL 1.2" | "TSL 1.2" => input.wordlist_filter.clone(),
+            "NGSL 1.2" | "TSL 1.2" | "TOEIC 核心词汇" => input.wordlist_filter.clone(),
             _ => "all".to_string(),
         };
         let speech_engine = match input.speech_engine.as_str() {
@@ -756,32 +851,77 @@ impl WordMemoryStore {
         let settings = self.get_settings()?;
         let now = now_sec();
 
-        let total_words: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM words", [], |r| r.get(0))
-            .unwrap_or(0);
-        let learned_words: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM study_progress WHERE reps > 0", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or(0);
-        let mastered_words: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM study_progress WHERE state = 'review' AND stability >= 14.0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let due_reviews: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM study_progress WHERE reps > 0 AND due_at <= ?1",
-                params![now],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let (total_words, learned_words, mastered_words, due_reviews): (i64, i64, i64, i64) =
+            if settings.wordlist_filter == "all" {
+                let t = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM words", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let l = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM study_progress WHERE reps > 0", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(0);
+                let m = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM study_progress WHERE state = 'review' AND stability >= 14.0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let d = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM study_progress WHERE reps > 0 AND due_at <= ?1",
+                        params![now],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                (t, l, m, d)
+            } else {
+                let wl = &settings.wordlist_filter;
+                let t = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM word_wordlists WHERE wordlist = ?1",
+                        params![wl],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let l = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM study_progress sp
+                         INNER JOIN word_wordlists ww ON ww.word_id = sp.word_id
+                         WHERE ww.wordlist = ?1 AND sp.reps > 0",
+                        params![wl],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let m = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM study_progress sp
+                         INNER JOIN word_wordlists ww ON ww.word_id = sp.word_id
+                         WHERE ww.wordlist = ?1 AND sp.state = 'review' AND sp.stability >= 14.0",
+                        params![wl],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let d = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM study_progress sp
+                         INNER JOIN word_wordlists ww ON ww.word_id = sp.word_id
+                         WHERE ww.wordlist = ?1 AND sp.reps > 0 AND sp.due_at <= ?2",
+                        params![wl, now],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                (t, l, m, d)
+            };
         let unresolved_errors: i64 = self
             .conn
             .query_row(
@@ -1064,9 +1204,10 @@ impl WordMemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT w.id, w.rank FROM words w
+                        "SELECT w.id, ww.rank FROM word_wordlists ww
+                         INNER JOIN words w ON w.id = ww.word_id
                          LEFT JOIN study_progress p ON p.word_id = w.id
-                         WHERE w.wordlist = ?1 AND (p.word_id IS NULL OR p.reps = 0) AND w.id != ?2",
+                         WHERE ww.wordlist = ?1 AND (p.word_id IS NULL OR p.reps = 0) AND w.id != ?2",
                     )
                     .map_err(|e| e.to_string())?;
                 let rows = stmt
@@ -1092,7 +1233,10 @@ impl WordMemoryStore {
         } else {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id, rank FROM words WHERE wordlist = ?1 AND id != ?2")
+                .prepare(
+                    "SELECT ww.word_id, ww.rank FROM word_wordlists ww
+                     WHERE ww.wordlist = ?1 AND ww.word_id != ?2",
+                )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![wordlist_filter, excl], |r| {
@@ -1253,22 +1397,41 @@ impl WordMemoryStore {
         Ok(cards)
     }
 
-    fn pick_due_review_word(&self, exclude_id: Option<i64>) -> Result<Option<i64>, String> {
+    fn pick_due_review_word(
+        &self,
+        wordlist_filter: &str,
+        exclude_id: Option<i64>,
+    ) -> Result<Option<i64>, String> {
         let now = now_sec();
         let excl = exclude_id.unwrap_or(-1);
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT word_id FROM study_progress
-                 WHERE reps > 0 AND due_at <= ?1 AND word_id != ?2
-                 ORDER BY due_at ASC LIMIT 12",
-            )
-            .map_err(|e| e.to_string())?;
-        let ids: Vec<i64> = stmt
-            .query_map(params![now, excl], |r| r.get::<_, i64>(0))
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .collect();
+        let ids: Vec<i64> = if wordlist_filter == "all" {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT word_id FROM study_progress
+                     WHERE reps > 0 AND due_at <= ?1 AND word_id != ?2
+                     ORDER BY due_at ASC LIMIT 12",
+                )
+                .map_err(|e| e.to_string())?;
+            stmt.query_map(params![now, excl], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect()
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT sp.word_id FROM study_progress sp
+                     INNER JOIN word_wordlists ww ON ww.word_id = sp.word_id
+                     WHERE ww.wordlist = ?1 AND sp.reps > 0 AND sp.due_at <= ?2 AND sp.word_id != ?3
+                     ORDER BY sp.due_at ASC LIMIT 12",
+                )
+                .map_err(|e| e.to_string())?;
+            stmt.query_map(params![wordlist_filter, now, excl], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect()
+        };
         if ids.is_empty() {
             return Ok(None);
         }
@@ -1425,19 +1588,28 @@ impl WordMemoryStore {
             if err_hit {
                 if let Some(eid) = self.pick_error_book_word(excl)? {
                     (Some(eid), "error_book".to_string())
+                } else if let Some(nid) =
+                    self.pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
+                {
+                    (Some(nid), "new".to_string())
                 } else {
+                    // All words in this wordlist (including duplicates learned in other lists) are already learned -> review only!
                     let wid = self
-                        .pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
+                        .pick_due_review_word(&settings.wordlist_filter, excl)?
                         .or(self.pick_rank_weighted_word(&settings.wordlist_filter, false, excl)?)
                         .or(self.pick_rank_weighted_word("all", false, None)?);
-                    (wid, "new".to_string())
+                    (wid, "review".to_string())
                 }
+            } else if let Some(nid) =
+                self.pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
+            {
+                (Some(nid), "new".to_string())
             } else {
                 let wid = self
-                    .pick_rank_weighted_word(&settings.wordlist_filter, true, excl)?
+                    .pick_due_review_word(&settings.wordlist_filter, excl)?
                     .or(self.pick_rank_weighted_word(&settings.wordlist_filter, false, excl)?)
                     .or(self.pick_rank_weighted_word("all", false, None)?);
-                (wid, "new".to_string())
+                (wid, "review".to_string())
             }
         } else {
             // Randomly inject unresolved words from error_logs according to configured probability
@@ -1452,7 +1624,7 @@ impl WordMemoryStore {
             if let Some(eid) = error_pick {
                 (Some(eid), "error_book".to_string())
             } else {
-                let due_id = self.pick_due_review_word(excl)?;
+                let due_id = self.pick_due_review_word(&settings.wordlist_filter, excl)?;
                 let want_due = due_id.is_some()
                     && (today_new >= settings.daily_new_words || rng.gen_bool(0.5));
                 if want_due {
@@ -1464,10 +1636,11 @@ impl WordMemoryStore {
                 } else if let Some(did) = due_id {
                     (Some(did), "review".to_string())
                 } else {
+                    // All words in this wordlist are already learned (including duplicates from other wordlists) -> review only!
                     let wid = self
                         .pick_rank_weighted_word(&settings.wordlist_filter, false, excl)?
                         .or(self.pick_rank_weighted_word("all", false, None)?);
-                    (wid, "new".to_string())
+                    (wid, "review".to_string())
                 }
             }
         };
@@ -1718,8 +1891,8 @@ impl WordMemoryStore {
             } else {
                 "SELECT sp.word_id
                  FROM study_progress sp
-                 INNER JOIN words w ON w.id = sp.word_id
-                 WHERE sp.reps > 0 AND w.wordlist = ?1
+                 INNER JOIN word_wordlists ww ON ww.word_id = sp.word_id
+                 WHERE sp.reps > 0 AND ww.wordlist = ?1
                  ORDER BY RANDOM()"
             };
             let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -2010,7 +2183,7 @@ impl WordMemoryStore {
              ORDER BY w.rank ASC, w.id ASC
              LIMIT ?1"
         } else if q.is_empty() {
-            "SELECT w.id, w.wordlist, w.rank, w.word, w.phonetic,
+            "SELECT w.id, w.wordlist, ww.rank, w.word, w.phonetic,
                     w.pos_n, w.pos_v, w.pos_adj, w.pos_adv, w.pos_prep, w.pos_pron, w.pos_conj,
                     w.pos_aux, w.pos_art, w.pos_num, w.pos_interj, w.pos_part, w.pos_other,
                     w.en_brief,
@@ -2018,10 +2191,11 @@ impl WordMemoryStore {
                     w.en_aux, w.en_art, w.en_num, w.en_interj, w.en_part, w.en_other,
                     w.example_en, w.example_zh, w.domain_def, w.inflection, w.example_source,
                     COALESCE(p.state, 'new'), COALESCE(p.reps, 0), COALESCE(p.lapses, 0), COALESCE(p.stability, 0.0)
-             FROM words w
+             FROM word_wordlists ww
+             INNER JOIN words w ON w.id = ww.word_id
              LEFT JOIN study_progress p ON p.word_id = w.id
-             WHERE w.wordlist = ?1
-             ORDER BY w.rank ASC, w.id ASC
+             WHERE ww.wordlist = ?1
+             ORDER BY ww.rank ASC, w.id ASC
              LIMIT ?2"
         } else if wordlist == "all" {
             "SELECT w.id, w.wordlist, w.rank, w.word, w.phonetic,
@@ -2038,7 +2212,7 @@ impl WordMemoryStore {
              ORDER BY CASE WHEN LOWER(w.word) = LOWER(?2) THEN 0 WHEN LOWER(w.word) LIKE LOWER(?3) THEN 1 ELSE 2 END, w.rank ASC
              LIMIT ?4"
         } else {
-            "SELECT w.id, w.wordlist, w.rank, w.word, w.phonetic,
+            "SELECT w.id, w.wordlist, ww.rank, w.word, w.phonetic,
                     w.pos_n, w.pos_v, w.pos_adj, w.pos_adv, w.pos_prep, w.pos_pron, w.pos_conj,
                     w.pos_aux, w.pos_art, w.pos_num, w.pos_interj, w.pos_part, w.pos_other,
                     w.en_brief,
@@ -2046,10 +2220,11 @@ impl WordMemoryStore {
                     w.en_aux, w.en_art, w.en_num, w.en_interj, w.en_part, w.en_other,
                     w.example_en, w.example_zh, w.domain_def, w.inflection, w.example_source,
                     COALESCE(p.state, 'new'), COALESCE(p.reps, 0), COALESCE(p.lapses, 0), COALESCE(p.stability, 0.0)
-             FROM words w
+             FROM word_wordlists ww
+             INNER JOIN words w ON w.id = ww.word_id
              LEFT JOIN study_progress p ON p.word_id = w.id
-             WHERE w.wordlist = ?1 AND (w.word LIKE ?2 OR w.pos_n LIKE ?2 OR w.pos_v LIKE ?2 OR w.pos_adj LIKE ?2 OR w.pos_adv LIKE ?2)
-             ORDER BY CASE WHEN LOWER(w.word) = LOWER(?3) THEN 0 WHEN LOWER(w.word) LIKE LOWER(?4) THEN 1 ELSE 2 END, w.rank ASC
+             WHERE ww.wordlist = ?1 AND (w.word LIKE ?2 OR w.pos_n LIKE ?2 OR w.pos_v LIKE ?2 OR w.pos_adj LIKE ?2 OR w.pos_adv LIKE ?2)
+             ORDER BY CASE WHEN LOWER(w.word) = LOWER(?3) THEN 0 WHEN LOWER(w.word) LIKE LOWER(?4) THEN 1 ELSE 2 END, ww.rank ASC
              LIMIT ?5"
         };
 
@@ -2231,6 +2406,24 @@ impl WordMemoryStore {
                 )
                 .map_err(|e| e.to_string())?;
 
+            let mut wl_upsert_stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO word_wordlists (word_id, wordlist, rank)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut wl_label_stmt = tx
+                .prepare(
+                    "UPDATE words
+                     SET wordlist = COALESCE(
+                         (SELECT GROUP_CONCAT(wordlist, ' · ')
+                          FROM (SELECT wordlist FROM word_wordlists WHERE word_id = ?1 ORDER BY wordlist ASC)),
+                         wordlist
+                     )
+                     WHERE id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+
             for row in &parsed_rows {
                 let exists: Option<i64> = check_stmt
                     .query_row(params![&row[2]], |r| r.get(0))
@@ -2245,10 +2438,21 @@ impl WordMemoryStore {
                         &row[31], &row[32], &row[33], &row[34], &row[35], now,
                     ])
                     .map_err(|e| format!("写入单词 '{}' 失败: {e}", row[2]))?;
-                if exists.is_some() {
-                    updated += 1;
-                } else {
-                    inserted += 1;
+                let wid: i64 = match exists {
+                    Some(id) => {
+                        updated += 1;
+                        id
+                    }
+                    None => {
+                        inserted += 1;
+                        check_stmt
+                            .query_row(params![&row[2]], |r| r.get(0))
+                            .map_err(|e| e.to_string())?
+                    }
+                };
+                if !row[0].trim().is_empty() {
+                    let _ = wl_upsert_stmt.execute(params![wid, row[0].trim(), rank]);
+                    let _ = wl_label_stmt.execute(params![wid]);
                 }
             }
         }
@@ -2358,8 +2562,8 @@ impl WordMemoryStore {
             self.conn
                 .query_row(
                     "SELECT COUNT(*) FROM study_progress sp
-                     INNER JOIN words w ON w.id = sp.word_id
-                     WHERE sp.reps > 0 AND w.wordlist = ?1",
+                     INNER JOIN word_wordlists ww ON ww.word_id = sp.word_id
+                     WHERE sp.reps > 0 AND ww.wordlist = ?1",
                     params![settings.wordlist_filter],
                     |r| r.get(0),
                 )
@@ -2395,8 +2599,8 @@ impl WordMemoryStore {
                 .query_row(
                     "SELECT sp.word_id
                      FROM study_progress sp
-                     INNER JOIN words w ON w.id = sp.word_id
-                     WHERE sp.reps > 0 AND w.wordlist = ?1 AND sp.word_id != ?2
+                     INNER JOIN word_wordlists ww ON ww.word_id = sp.word_id
+                     WHERE sp.reps > 0 AND ww.wordlist = ?1 AND sp.word_id != ?2
                      ORDER BY RANDOM()
                      LIMIT 1",
                     params![settings.wordlist_filter, exclude_id],
@@ -2769,5 +2973,83 @@ impl WordMemoryStore {
             buckets,
             recent_errors,
         })
+    }
+}
+
+
+#[cfg(test)]
+mod multi_wordlist_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_words_are_not_relearned_only_reviewed_and_tested() {
+        let tmp = std::env::temp_dir().join(format!(
+            "obox_wm_wl_test_{}_{}",
+            std::process::id(),
+            now_sec()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("assets")).unwrap();
+        let seed_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/vocab_seed.db");
+        fs::copy(&seed_src, tmp.join("assets/vocab_seed.db")).unwrap();
+
+        let mut store = WordMemoryStore::open_at(&tmp).unwrap();
+
+        // Pick a known shared word between NGSL 1.2 and TOEIC 核心词汇 (e.g. "account")
+        let account_id: i64 = store
+            .conn
+            .query_row(
+                "SELECT id FROM words WHERE LOWER(word) = 'account'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let lists: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT wordlist FROM word_wordlists WHERE word_id = ?1 ORDER BY wordlist")
+                .unwrap();
+            stmt.query_map(params![account_id], |r| r.get(0))
+                .unwrap()
+                .flatten()
+                .collect()
+        };
+        assert!(lists.contains(&"NGSL 1.2".to_string()));
+        assert!(lists.contains(&"TOEIC 核心词汇".to_string()));
+
+        // Learn "account" under NGSL 1.2
+        store.mark_studied(account_id, "2026-12-27").unwrap();
+
+        // Switch active wordlist to TOEIC 核心词汇
+        let mut s = store.get_settings().unwrap();
+        s.wordlist_filter = "TOEIC 核心词汇".to_string();
+        store.update_settings(&s).unwrap();
+
+        // 1) "account" MUST NOT appear among unlearned TOEIC words!
+        let unlearned_has_account: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM word_wordlists ww
+                 LEFT JOIN study_progress p ON p.word_id = ww.word_id
+                 WHERE ww.wordlist = 'TOEIC 核心词汇' AND (p.word_id IS NULL OR p.reps = 0) AND ww.word_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unlearned_has_account, 0);
+
+        // 2) "account" MUST appear in TOEIC Random Review!
+        let (rev_card, learned_cnt) = store.next_random_learned_word(None).unwrap();
+        assert_eq!(learned_cnt, 1);
+        assert_eq!(rev_card.unwrap().id, account_id);
+
+        // 3) "account" MUST appear in TOEIC Quiz!
+        let (quiz_qs, quiz_learned) = store.generate_quiz("single", 10).unwrap();
+        assert_eq!(quiz_learned, 1);
+        assert_eq!(quiz_qs.len(), 1);
+        assert_eq!(quiz_qs[0].word_id, account_id);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
