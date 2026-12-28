@@ -1413,10 +1413,12 @@ impl WordMemoryStore {
                      ORDER BY due_at ASC LIMIT 12",
                 )
                 .map_err(|e| e.to_string())?;
-            stmt.query_map(params![now, excl], |r| r.get::<_, i64>(0))
+            let out: Vec<i64> = stmt
+                .query_map(params![now, excl], |r| r.get::<_, i64>(0))
                 .map_err(|e| e.to_string())?
                 .flatten()
-                .collect()
+                .collect();
+            out
         } else {
             let mut stmt = self
                 .conn
@@ -1427,10 +1429,12 @@ impl WordMemoryStore {
                      ORDER BY sp.due_at ASC LIMIT 12",
                 )
                 .map_err(|e| e.to_string())?;
-            stmt.query_map(params![wordlist_filter, now, excl], |r| r.get::<_, i64>(0))
+            let out: Vec<i64> = stmt
+                .query_map(params![wordlist_filter, now, excl], |r| r.get::<_, i64>(0))
                 .map_err(|e| e.to_string())?
                 .flatten()
-                .collect()
+                .collect();
+            out
         };
         if ids.is_empty() {
             return Ok(None);
