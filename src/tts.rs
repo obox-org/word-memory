@@ -196,10 +196,15 @@ where
     let mode = normalize_engine_mode(configured_mode);
     let probe = detect_os_tts();
 
+    // Leading warm-up buffer (340ms) wakes Windows WASAPI / Bluetooth / USB DACs before syllable 1,
+    // and trailing buffer (220ms) prevents final-consonant clipping when the audio stream closes.
+    const AUDIO_LEAD_PAD_MS: u32 = 400;
+    const AUDIO_TAIL_PAD_MS: u32 = 240;
+
     // Scheme 2 (OS Native Offline TTS) when mode is "auto" or "os_tts" AND probe says available
     if mode != "ipa_synth" && probe.available {
         let cache_key = format!(
-            "os3_{}_{}_{:016x}.wav",
+            "os4_{}_{}_{:016x}.wav",
             probe.backend,
             clean_accent,
             fnv1a_64(text.as_bytes())
@@ -217,8 +222,9 @@ where
             }
         }
 
-        if let Ok(wav_bytes) = synthesize_os_tts_wav(&probe.backend, &text, clean_accent) {
-            if is_valid_wav(&wav_bytes) {
+        if let Ok(raw_wav) = synthesize_os_tts_wav(&probe.backend, &text, clean_accent) {
+            if is_valid_wav(&raw_wav) {
+                let wav_bytes = pad_pcm_wav(&raw_wav, AUDIO_LEAD_PAD_MS, AUDIO_TAIL_PAD_MS);
                 if fs::create_dir_all(cache_dir).is_ok() {
                     let _ = fs::write(&cache_path, &wav_bytes);
                     prune_wav_cache(cache_dir, 400);
@@ -237,7 +243,8 @@ where
 
     // Scheme 1: Pure-Rust Local IPA Phonetic Formant Synthesizer (always succeeds offline!)
     let fallback_used = mode != "ipa_synth";
-    let wav_bytes = synthesize_ipa_wav(&text, phonetic_hint, clean_accent, word_ipa_lookup);
+    let raw_ipa_wav = synthesize_ipa_wav(&text, phonetic_hint, clean_accent, word_ipa_lookup);
+    let wav_bytes = pad_pcm_wav(&raw_ipa_wav, AUDIO_LEAD_PAD_MS, AUDIO_TAIL_PAD_MS);
     Ok(SynthesizedAudio {
         wav_bytes,
         engine: "ipa_synth".to_string(),
@@ -281,10 +288,12 @@ mod win_audio {
         let Ok(mut guard) = active_buffer().lock() else {
             return false;
         };
-        unsafe {
-            PlaySoundA(std::ptr::null(), std::ptr::null_mut(), 0);
+        if !guard.is_empty() {
+            unsafe {
+                PlaySoundA(std::ptr::null(), std::ptr::null_mut(), 0);
+            }
+            guard.clear();
         }
-        guard.clear();
         guard.extend_from_slice(wav);
         let ok = unsafe {
             PlaySoundA(
@@ -483,7 +492,15 @@ try {
     [System.Speech.AudioFormat.AudioChannel]::Mono
   )
   $synth.SetOutputToWaveFile($outPath, $fmt)
-  $synth.Speak($text)
+  try {
+    $pb = New-Object System.Speech.Synthesis.PromptBuilder
+    $pb.AppendBreak([System.TimeSpan]::FromMilliseconds(140))
+    $pb.AppendText($text)
+    $pb.AppendBreak([System.TimeSpan]::FromMilliseconds(120))
+    $synth.Speak($pb)
+  } catch {
+    $synth.Speak($text)
+  }
   $synth.SetOutputToNull()
   $synth.Dispose()
   $done = $true
@@ -500,7 +517,12 @@ if (-not $done) {
   $voice.AudioOutputStream = $stream
   $voice.Rate = -1
   $voice.Volume = 100
-  $null = $voice.Speak($text, 0)
+  try {
+    $escaped = [System.Security.SecurityElement]::Escape($text)
+    $null = $voice.Speak("<silence msec='120'/>" + $escaped + "<silence msec='120'/>", 8)
+  } catch {
+    $null = $voice.Speak($text, 0)
+  }
   $stream.Close()
 }"#;
 
@@ -1585,6 +1607,137 @@ pub fn wav_duration_ms(bytes: &[u8]) -> u64 {
     parse_pcm_wav_info(bytes).map(|(ms, _, _)| ms).unwrap_or(800)
 }
 
+/// Prepend an inaudible ultra-low-level warm-up lead-in (`-78 dBFS`) and append trailing silence
+/// to a standard PCM WAV so Windows WASAPI / Bluetooth / USB / Realtek audio endpoints wake up
+/// completely before the first phoneme begins and never clip the start or end of a word.
+pub fn pad_pcm_wav(bytes: &[u8], lead_ms: u32, tail_ms: u32) -> Vec<u8> {
+    if bytes.len() <= 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return bytes.to_vec();
+    }
+    let mut pos = 12usize;
+    let mut audio_format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+        if chunk_id == b"fmt " && payload_end - payload_start >= 16 {
+            let p = &bytes[payload_start..payload_end];
+            audio_format = u16::from_le_bytes([p[0], p[1]]);
+            channels = u16::from_le_bytes([p[2], p[3]]);
+            sample_rate = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+            bits_per_sample = u16::from_le_bytes([p[14], p[15]]);
+        } else if chunk_id == b"data" && payload_end > payload_start {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+        }
+        let padded = chunk_size.saturating_add(chunk_size & 1);
+        let next_pos = payload_start.saturating_add(padded);
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if audio_format != 1
+        || !(1..=2).contains(&channels)
+        || !(8000..=96000).contains(&sample_rate)
+        || (bits_per_sample != 8 && bits_per_sample != 16)
+    {
+        return bytes.to_vec();
+    }
+    let Some(raw_data) = data_slice else {
+        return bytes.to_vec();
+    };
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    let block_align = (channels as usize) * bytes_per_sample;
+    let aligned_len = (raw_data.len() / block_align) * block_align;
+    let orig_data = &raw_data[..aligned_len];
+
+    let lead_frames = ((sample_rate as u64) * (lead_ms as u64) / 1000) as usize;
+    let tail_frames = ((sample_rate as u64) * (tail_ms as u64) / 1000) as usize;
+    let lead_bytes = lead_frames * block_align;
+    let tail_bytes = tail_frames * block_align;
+    let total_data_bytes = lead_bytes
+        .saturating_add(orig_data.len())
+        .saturating_add(tail_bytes);
+    let Ok(data_chunk_u32) = u32::try_from(total_data_bytes) else {
+        return bytes.to_vec();
+    };
+    let riff_size = 36u32.saturating_add(data_chunk_u32);
+    let byte_rate = sample_rate.saturating_mul(block_align as u32);
+
+    let mut out = Vec::with_capacity(44 + total_data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&(block_align as u16).to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_chunk_u32.to_le_bytes());
+
+    // Ultra-quiet (-78 dBFS, +/-4 LSB) non-zero warm-up signal wakes sleeping DAC/Bluetooth pipelines
+    // without any audible sound, smoothly tapering to zero right before speech starts.
+    let fade_frames = ((sample_rate as usize) / 125).max(16).min(lead_frames / 4 + 1);
+    if bits_per_sample == 16 {
+        let phase_step = 2.0 * PI * 195.0 / (sample_rate as f64);
+        for f in 0..lead_frames {
+            let env = if f < fade_frames {
+                (f as f64) / (fade_frames as f64)
+            } else if f + fade_frames >= lead_frames {
+                ((lead_frames - f) as f64) / (fade_frames as f64)
+            } else {
+                1.0
+            };
+            let sample = ((f as f64 * phase_step).sin() * 4.0 * env).round() as i16;
+            let le = sample.to_le_bytes();
+            for _ in 0..channels {
+                out.extend_from_slice(&le);
+            }
+        }
+    } else {
+        for f in 0..lead_frames {
+            let val: u8 = if f + fade_frames >= lead_frames {
+                128
+            } else if (f / 48) % 2 == 0 {
+                129
+            } else {
+                127
+            };
+            for _ in 0..channels {
+                out.push(val);
+            }
+        }
+    }
+
+    // Original speech PCM payload untouched
+    out.extend_from_slice(orig_data);
+
+    // Clean trailing silence so final plosives/fricatives finish before device release
+    if bits_per_sample == 16 {
+        out.resize(out.len() + tail_bytes, 0u8);
+    } else {
+        out.resize(out.len() + tail_bytes, 128u8);
+    }
+
+    out
+}
+
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1655,5 +1808,51 @@ fn prune_wav_cache(dir: &Path, max_files: usize) {
     let to_remove = entries.len().saturating_sub(max_files);
     for (_, path) in entries.into_iter().take(to_remove) {
         let _ = fs::remove_file(path);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_pcm_wav_preserves_speech_and_adds_warmup_and_tail() {
+        let raw = synthesize_ipa_wav("hello", Some("həˈloʊ"), "us", |_| None);
+        assert!(is_valid_wav(&raw));
+        let raw_ms = wav_duration_ms(&raw);
+
+        let padded = pad_pcm_wav(&raw, 400, 240);
+        assert!(is_valid_wav(&padded));
+        let padded_ms = wav_duration_ms(&padded);
+        assert!(
+            padded_ms >= raw_ms + 620 && padded_ms <= raw_ms + 660,
+            "expected padded_ms ({padded_ms}) ~= raw_ms ({raw_ms}) + 640"
+        );
+
+        // Verify warm-up lead-in region is non-zero (wakes DACs) yet ultra-quiet (<= 6 LSB)
+        let lead_frames = (SAMPLE_RATE_U32 as usize * 400) / 1000;
+        let lead_slice = &padded[44..44 + lead_frames * 2];
+        let mut lead_peak = 0i32;
+        for chunk in lead_slice.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+            lead_peak = lead_peak.max(s.abs());
+        }
+        assert!(lead_peak >= 2 && lead_peak <= 6, "unexpected lead_peak={lead_peak}");
+
+        // Verify original speech PCM payload is preserved verbatim after lead-in
+        let raw_data = &raw[44..];
+        let padded_speech_start = 44 + lead_frames * 2;
+        assert_eq!(
+            &padded[padded_speech_start..padded_speech_start + raw_data.len()],
+            raw_data
+        );
+    }
+
+    #[test]
+    fn is_valid_wav_rejects_warmup_only_without_speech() {
+        let silent = encode_pcm16_wav(&vec![0.0; 2205], SAMPLE_RATE_U32);
+        let padded_silent = pad_pcm_wav(&silent, 400, 240);
+        assert!(!is_valid_wav(&padded_silent));
     }
 }

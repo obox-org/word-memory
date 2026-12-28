@@ -77,7 +77,7 @@ function cleanupBlobUrl(): void {
   }
 }
 
-export function stopSpeech(): void {
+export function stopSpeech(notifyNative = true): void {
   playSeq += 1;
   if (activeNativeTimer !== null) {
     window.clearTimeout(activeNativeTimer);
@@ -90,7 +90,9 @@ export function stopSpeech(): void {
   }
   if (nativePlaybackActive) {
     nativePlaybackActive = false;
-    void invokeWordCommand('wordMemory.stopSpeech').catch(() => {});
+    if (notifyNative) {
+      void invokeWordCommand('wordMemory.stopSpeech').catch(() => {});
+    }
   }
   if (activeSource) {
     try {
@@ -309,7 +311,8 @@ export async function speakText(
   if (!cleaned) return false;
 
   getOrUnlockAudioContext();
-  stopSpeech();
+  // Do not fire async stopSpeech IPC right before getSpeechAudio — Rust stops prior playback synchronously.
+  stopSpeech(false);
   const seq = playSeq;
   const phonetic = options?.phonetic?.trim() ?? '';
   const engineKey = options?.engineMode ?? 'auto';
