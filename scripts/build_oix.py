@@ -75,6 +75,9 @@ def main() -> None:
         zf.writestr("manifest.json", manifest_bytes)
         zf.write(staged_bin, out_name)
         zf.write(seed_db, "assets/vocab_seed.db")
+        raw_csv = ROOT / "assets" / "NGSL_TSL_1.2.csv"
+        if raw_csv.is_file():
+            zf.write(raw_csv, "assets/NGSL_TSL_1.2.csv")
         for rel in ("i18n/zh-CN.json", "i18n/en-US.json", "README.md"):
             p = ROOT / rel
             if p.is_file():
